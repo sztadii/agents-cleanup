@@ -36,32 +36,19 @@ Both `--hardcore` and `--soft` scan repositories under the current directory and
 
 ## Examples
 
-Run all Git cleanup actions in one repository without an age limit.
+Run either command without `--apply` first to preview the plan. Review it before running the command as shown.
+
+Run all Git cleanup actions across repositories under `~/projects` and clean up inactive sessions globally, with no age limit.
 **Warning:** `--hardcore` can discard uncommitted changes, unmerged branches, and stashes.
 
 ```sh
-agents-cleanup --hardcore --repo ~/projects/my-app
-agents-cleanup --hardcore --repo ~/projects/my-app --apply
+agents-cleanup --hardcore --repos-dir ~/projects --apply
 ```
 
-Clean up unused worktrees and merged branches under `~/projects`, plus inactive sessions across all projects.
+Remove unused worktrees and merged branches across repositories under `~/projects`.
 
 ```sh
-agents-cleanup --soft --repos-dir ~/projects
-agents-cleanup --soft --repos-dir ~/projects --apply
-```
-
-Preview Git cleanup across projects, then apply the reviewed plan.
-
-```sh
-agents-cleanup --repos-dir ~/projects --worktrees --branches
 agents-cleanup --repos-dir ~/projects --worktrees --branches --apply
-```
-
-Preview inactive sessions at least 14 days old.
-
-```sh
-agents-cleanup --codex --claude --days 14
 ```
 
 ## Optional configuration
