@@ -52,6 +52,7 @@ function parseOptions(args) {
   }
   const opt = { ...config, ...cli }
   if (command) opt.apply = command === 'apply'
+  if (config?.apply && opt.apply) opt.directApply = true
   if (opt.repo && opt['repos-dir']) usage('Choose one repository selector.')
   if (opt['repos-dir']?.some((dir) => !dir)) usage('Expected a repository directory.')
   if (opt.soft && (opt.hardcore || opt.force))
@@ -116,7 +117,7 @@ function readConfig(flags) {
 
 function createOutput(opt) {
   const { apply } = opt
-  const plan = preview(opt)
+  const plan = opt.directApply ? null : preview(opt)
   const queue = []
   let groupName
   function log(...args) {
@@ -166,7 +167,7 @@ function createOutput(opt) {
     if (count + errors + reports === before) detail('    No changes')
   }
   function action(label, run, paths = [], state) {
-    plan.record(groupName, label, paths, state)
+    plan?.record(groupName, label, paths, state)
     flush()
     if (apply) queue.push(run)
     count++
@@ -175,7 +176,7 @@ function createOutput(opt) {
   }
   function summary() {
     if (errors && apply) throw Error('Scan failed. Nothing was applied.')
-    if (!errors) plan.verify()
+    if (!errors) plan?.verify()
     heading([count, apply ? 'completed' : 'planned', '·', errors, 'errors'].join(' '))
     for (const run of queue) run()
   }
@@ -189,7 +190,7 @@ function usage(error) {
   console.log(`
 ${title('agents-cleanup')} ${styleText('dim', '[check|apply] [actions] [options]')}
 ${styleText('green', 'Preview by default')} · Use apply or --apply to execute the last matching preview.
-Optional ./agents-cleanup.json (JSON) sets defaults. Use check to override apply: true.
+Setting "apply": true in ./agents-cleanup.json skips preview verification. Use check to preview only.
 Use absolute paths or ~ for your home directory in repo and repos-dir in the configuration file.
 
 ${title('Actions')}

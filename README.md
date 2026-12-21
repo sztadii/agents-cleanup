@@ -85,4 +85,5 @@ agents-cleanup        # Preview the configured actions
 agents-cleanup apply  # Apply the plan after reviewing it
 ```
 
-If you set `"apply": true`, use `agents-cleanup check` to preview, then `agents-cleanup` to apply.
+**With `"apply": true`, cleanup runs immediately without requiring or verifying a previous preview.**
+Use `agents-cleanup check` for a preview only. Review the configuration before running cleanup in an unfamiliar directory.
