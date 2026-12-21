@@ -34,8 +34,8 @@ description that starts with a lowercase letter.
 
 ## GitHub releases
 
-Publish the first release manually as `v0.0.1`. After that, CI releases
+CI publishes GitHub releases
 from `main` when both test jobs pass. The highest change since the last
 tag wins. Use `[breaking]` for major, `[feature]` for minor, and `[fix]`
 or `[performance]` for patch. Other prefixes skip release.
-Git tags track the release version. Leave the package version unchanged.
+Git tags track the release version. Keep the private package unversioned.

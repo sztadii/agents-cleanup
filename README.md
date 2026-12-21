@@ -7,7 +7,7 @@ Clean up Git repositories and coding agent sessions. Requires Node.js 24.2+, Git
 Choose a tag from [GitHub Releases](https://github.com/sztadii/agents-cleanup/releases).
 
 ```sh
-npx --ignore-scripts github:sztadii/agents-cleanup#v0.0.1 --worktrees
+npx --ignore-scripts github:sztadii/agents-cleanup#v1.0.0 --worktrees
 ```
 
 ## Install in a project
@@ -17,7 +17,7 @@ Add these entries to your `package.json` to run the CLI without a separate clone
 ```json
 {
   "devDependencies": {
-    "agents-cleanup": "github:sztadii/agents-cleanup#v0.0.1"
+    "agents-cleanup": "github:sztadii/agents-cleanup#v1.0.0"
   },
   "scripts": {
     "cleanup": "agents-cleanup --worktrees"
