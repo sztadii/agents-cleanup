@@ -18,7 +18,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-const cli = fileURLToPath(new URL('./cleanup.mjs', import.meta.url))
+const cli = fileURLToPath(new URL('../cleanup.mjs', import.meta.url))
 const ids = Array.from({ length: 5 }, (_, i) => `00000000-0000-4000-8000-00000000000${i}`)
 test('Claude deletes only old transcripts', (t) => {
   const { home, run } = fixture(t)

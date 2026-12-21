@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-const cli = fileURLToPath(new URL('./cleanup.mjs', import.meta.url))
+const cli = fileURLToPath(new URL('../cleanup.mjs', import.meta.url))
 
 test('no arguments show usage without running cleanup or accepting help flags', (t) => {
   const { home, run } = fixture(t)
