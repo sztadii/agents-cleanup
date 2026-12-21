@@ -75,6 +75,29 @@ test('hardcore cleans inactive sessions alongside an active Codex turn', (t) => 
   assert.ok(!existsSync(transcript))
 })
 
+test('CLI-only Codex cleans inactive sessions and protects open transcripts', (t) => {
+  const { home, run } = fixture(t)
+  const files = createCodexProfile(home)
+  rmSync(join(home, 'sqlite'), { recursive: true })
+  const fd = openSync(files[1], 'r')
+  try {
+    assert.match(run('--codex', '--days', '0'), /1 planned/)
+    assert.match(run('--codex', '--days', '0', '--apply'), /1 completed/)
+    assert.deepEqual(files.map(existsSync), [false, true, true, true, true])
+    assert.ok(!existsSync(join(home, 'sqlite')))
+  } finally {
+    closeSync(fd)
+  }
+})
+
+test('an invalid Codex desktop database blocks session deletion', (t) => {
+  const { home, run } = fixture(t)
+  const files = createCodexProfile(home)
+  writeFileSync(join(home, 'sqlite', 'codex.db'), 'invalid database')
+  assert.throws(() => run('--codex', '--days', '0', '--apply'), /not a database/)
+  assert.ok(files.every(existsSync))
+})
+
 test('Codex skips parents, active and pinned threads and invokes deletion by exact UUID', (t) => {
   const { home, run } = fixture(t)
   const files = createCodexProfile(home)

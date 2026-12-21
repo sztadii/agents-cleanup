@@ -1,5 +1,13 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -185,7 +193,9 @@ function codex(home) {
 
 function activeCodexSessions(home) {
   const desktop = join(home, 'sqlite', 'codex.db')
-  const turns = read(desktop, 'SELECT thread_id FROM active_chat_turns')
+  const turns = lstatSync(desktop, { throwIfNoEntry: false })
+    ? read(desktop, 'SELECT thread_id FROM active_chat_turns')
+    : []
   return new Set([process.env.CODEX_THREAD_ID, ...turns.map((row) => row.thread_id)])
 }
 

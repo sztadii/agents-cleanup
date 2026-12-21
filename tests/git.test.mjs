@@ -49,6 +49,25 @@ test('preview leaves all selected resources intact even with --force', (t) => {
   assert.ok(git('stash', 'list'))
 })
 
+test('preview and apply both refresh a stale origin before selecting branches', (t) => {
+  const { home, git, run, clean, branches } = fixture(t)
+  git('branch', 'merged')
+  const before = git('rev-parse', 'HEAD')
+  run(home, 'git', 'clone', 'origin.git', 'other')
+  run(home, 'git', '-C', 'other', 'commit', '--allow-empty', '-m', 'Remote change')
+  run(home, 'git', '-C', 'other', 'push', 'origin', 'trunk')
+  const tip = run(home, 'git', '-C', 'other', 'rev-parse', 'HEAD')
+  assert.equal(git('rev-parse', 'origin/trunk'), before)
+  assert.match(clean(home, '--branches'), /delete branch merged /)
+  assert.equal(git('rev-parse', 'origin/trunk'), tip)
+  assert.equal(git('rev-parse', 'HEAD'), before)
+  assert.deepEqual(branches(), ['merged', 'trunk'])
+  git('update-ref', 'refs/remotes/origin/trunk', before)
+  assert.match(clean(home, '--branches', '--apply'), /delete branch merged /)
+  assert.equal(git('rev-parse', 'origin/trunk'), tip)
+  assert.deepEqual(branches(), ['trunk'])
+})
+
 test('branch cleanup keeps unmerged work and checked-out branches', (t) => {
   const { home, tree, git, clean, branches } = fixture(t)
   git('worktree', 'add', '-b', 'linked', tree)

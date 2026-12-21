@@ -27,7 +27,7 @@ export async function cleanRepositories(context) {
   const paths = [...roots]
   for (let i = 0; i < paths.length; i += concurrency) {
     const batch = paths.slice(i, i + concurrency)
-    const results = await Promise.allSettled(batch.map((root) => checkOrigin(root, opt.apply)))
+    const results = await Promise.allSettled(batch.map(checkOrigin))
     for (const [index, result] of results.entries())
       context.group(batch[index], () => {
         if (result.status === 'rejected') throw result.reason
@@ -63,14 +63,20 @@ function scanDirectory(dir) {
   return repositories
 }
 
-async function checkOrigin(root, apply) {
+async function checkOrigin(root) {
   const run = (...args) => execAsync('git', args, gitOptions(root))
   const { stdout: remote } = await run('ls-remote', '--symref', 'origin', 'HEAD')
   const base = remote.match(/^ref: refs\/heads\/(.+)\tHEAD$/m)?.[1]
   const tip = remote.match(/^([0-9a-f]+)\tHEAD$/m)?.[1]
   if (!base || !tip) throw Error('Unknown origin HEAD')
-  if (apply)
-    await run('fetch', '--no-tags', 'origin', `refs/heads/${base}:refs/remotes/origin/${base}`)
+  await run(
+    'fetch',
+    '--no-tags',
+    '--no-recurse-submodules',
+    '--no-write-fetch-head',
+    'origin',
+    `refs/heads/${base}:refs/remotes/origin/${base}`,
+  )
   return { base, tip }
 }
 
@@ -84,7 +90,7 @@ function cleanRepository(root, { base, tip }, context) {
     throw Error(`Repository changed at ${root}`)
   const active = list.find((t) => current === t.worktree || current.startsWith(t.worktree + sep))
   if (git('rev-parse', '--verify', `refs/remotes/origin/${base}`) !== tip)
-    throw Error('Origin changed. Fetch origin and preview again.')
+    throw Error('Origin changed during the scan. Preview again.')
   const baseRef = `refs/heads/${base}`
   const occupied = new Set(list.map((t) => t.branch))
   const merged = new Set(
