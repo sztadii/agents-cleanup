@@ -1,0 +1,19 @@
+name: Setup
+description: Check out the repository, set up Node.js and install dependencies
+inputs:
+  fetch-depth:
+    description: Number of commits to fetch, or 0 for the full history
+    default: "1"
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v6
+      with:
+        fetch-depth: ${{ inputs.fetch-depth }}
+        persist-credentials: false
+    - uses: actions/setup-node@v6
+      with:
+        node-version-file: package.json
+        cache: npm
+    - run: npm ci --ignore-scripts
+      shell: bash

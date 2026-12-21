@@ -2,9 +2,6 @@ name: CI
 
 on: push
 
-permissions:
-  contents: read
-
 jobs:
   check:
     strategy:
@@ -13,14 +10,7 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
+      - uses: $/.github/actions/setup
       - run: npm run check
       - run: npm test
 
@@ -32,22 +22,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: $/.github/actions/setup
         with:
           fetch-depth: 0
-          persist-credentials: false
-      - name: Check for the first manual release
-        id: initial
-        run: echo "tag=$(git tag --merged HEAD --list v0.0.1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v6
-        if: steps.initial.outputs.tag != ''
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci --ignore-scripts
-        if: steps.initial.outputs.tag != ''
       - name: Publish GitHub release
-        if: steps.initial.outputs.tag != ''
         run: npm run release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
