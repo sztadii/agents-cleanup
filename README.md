@@ -1,84 +1,88 @@
 # agents-cleanup
 
-Clean up Git repositories and coding agent sessions. Requires Node.js 24.2+, Git and `lsof`.
+`agents-cleanup` helps you reclaim disk space across Git repositories without checking each one by hand.
+It’s especially useful with tools like T3 Code, where worktrees and local branches can remain after a task is done.
+You can also clear old stashes and inactive Codex and Claude Code sessions.
+A single preview lets you review everything selected for removal before anything is deleted.
 
-## Run from GitHub
+## Install globally
 
-Choose a tag from [GitHub Releases](https://github.com/sztadii/agents-cleanup/releases).
+Requires Node.js 24.2+, Git, and `lsof`.
 
 ```sh
-npx --ignore-scripts github:sztadii/agents-cleanup#v1.0.0 --worktrees
+npm install --global github:sztadii/agents-cleanup
 ```
 
-## Install in a project
+## Flags
 
-Add these entries to your `package.json` to run the CLI without a separate clone.
+Both `--hardcore` and `--soft` scan repositories under the current directory and clean up sessions globally. Use `--repo` for Git only.
+
+| Flag               | What it does                                                  |
+| ------------------ | ------------------------------------------------------------- |
+| `--hardcore`       | All actions with --force --days 0 and orphan cleanup          |
+| `--soft`           | Clean unused worktrees, merged branches and inactive sessions |
+| `--repo PATH`      | Select a repo, including hidden ones (repeatable)             |
+| `--repos-dir PATH` | Scan repos directly under PATH (repeatable)                   |
+| `--worktrees`      | Remove clean, unused worktrees and their merged branches      |
+| `--branches`       | Delete local branches merged into the default branch          |
+| `--checkout`       | Switch a clean checkout to the default branch                 |
+| `--stashes`        | Drop stash entries                                            |
+| `--codex`          | Delete inactive Codex sessions and related files globally     |
+| `--claude`         | Delete inactive Claude sessions and related files globally    |
+| `--days N`         | Minimum days (7 by default, 0 for all). Excludes checkout.    |
+| `--force`          | Allow dirty worktrees and unmerged branches                   |
+| `--apply`          | Execute the last matching preview once                        |
+| `-h, --help`       | Show help without reading configuration                       |
+
+## Examples
+
+Run all Git cleanup actions in one repository without an age limit.
+**Warning:** `--hardcore` can discard uncommitted changes, unmerged branches, and stashes.
+
+```sh
+agents-cleanup --hardcore --repo ~/projects/my-app
+agents-cleanup --hardcore --repo ~/projects/my-app --apply
+```
+
+Clean up unused worktrees and merged branches under `~/projects`, plus inactive sessions across all projects.
+
+```sh
+agents-cleanup --soft --repos-dir ~/projects
+agents-cleanup --soft --repos-dir ~/projects --apply
+```
+
+Preview Git cleanup across projects, then apply the reviewed plan.
+
+```sh
+agents-cleanup --repos-dir ~/projects --worktrees --branches
+agents-cleanup --repos-dir ~/projects --worktrees --branches --apply
+```
+
+Preview inactive sessions at least 14 days old.
+
+```sh
+agents-cleanup --codex --claude --days 14
+```
+
+## Optional configuration
+
+Save your defaults in `agents-cleanup.json` in the directory where you run the command.
 
 ```json
 {
-  "devDependencies": {
-    "agents-cleanup": "github:sztadii/agents-cleanup#v1.0.0"
-  },
-  "scripts": {
-    "cleanup": "agents-cleanup --worktrees"
-  }
+  "repos-dir": ["~/projects", "~/company"],
+  "worktrees": true,
+  "branches": true,
+  "days": 14,
+  "apply": false
 }
 ```
 
-Run `npm install` and commit `package-lock.json`. Use `npm run cleanup` to preview and `npm run cleanup -- --apply` to execute.
-
-## Preview and apply
-
-Run without `--apply` first. Review the plan, then repeat the same command in the same directory with `--apply`. Only the latest successful preview is valid, once. If the plan changes, cleanup stops before deleting anything. Preview again to continue.
+With this file, you can run cleanup without repeating the flags or paths.
 
 ```sh
-./cleanup.mjs --worktrees
-./cleanup.mjs --worktrees --apply
+agents-cleanup        # Preview the configured actions
+agents-cleanup apply  # Apply the plan after reviewing it
 ```
 
-Git scans refresh the default branch’s remote-tracking ref in both modes. The CLI stores a fingerprint of the plan in `~/.cache/agents-cleanup/preview`.
-
-## Local examples
-
-```sh
-./cleanup.mjs --repo ../repo-abc --worktrees
-./cleanup.mjs --codex --claude --days 14
-./cleanup.mjs --repo ../repo-abc --branches --force
-./cleanup.mjs --soft
-./cleanup.mjs --hardcore --repos-dir ~/projects --repos-dir ~/company-xyz
-```
-
-## Repository selection
-
-Git operations default to the current repository. Linked worktrees can be anywhere.
-
-- `--repo PATH` selects one repository, including hidden ones. Repeat for more.
-- `--repos-dir PATH` scans only immediate, non-hidden subdirectories. Repeat for more directories.
-
-## Operations
-
-| Flag                  | Action                                                                     |
-| --------------------- | -------------------------------------------------------------------------- |
-| `--worktrees`         | Remove clean, unused linked worktrees and their eligible merged branches.  |
-| `--branches`          | Delete eligible local branches merged into the default branch on `origin`. |
-| `--checkout`          | Switch a clean primary checkout to the default branch.                     |
-| `--stashes`           | Drop stash entries.                                                        |
-| `--codex`, `--claude` | Delete inactive sessions and related files globally.                       |
-
-## Modifiers
-
-- `--days N` sets the minimum age (default 7, 0 disables). Checkout ignores age.
-- `--force` allows dirty worktrees and unmerged branches to be removed.
-
-## Cleanup modes
-
-Both modes scan repositories directly under the current directory by default. Use `--repos-dir` to select other directories or `--repo` for Git-only cleanup. Override the minimum age with `--days N`.
-
-- `--soft` removes clean, unused linked worktrees, local branches merged into the default branch on `origin`, and inactive sessions. The default minimum age is 7 days. It cannot be combined with `--force` or `--hardcore`.
-- `--hardcore` runs all actions with `--force --days 0` and also removes known orphaned session files.
-
-**Sessions are global.** Both modes scan Codex and Claude Code profiles unless you use `--repo`. Active sessions and open files are skipped.
-
-Worktree removal and primary checkout cleanup skip directories where `lsof` detects an open file or working directory owned by the current user. An editor tab alone may not keep a file open.
-
-**Uncommitted changes can be lost.** On the default branch, `--hardcore` also clears staged, unstaged and untracked changes in idle primary checkouts. It preserves ignored files and local commits there. Dirty primary checkouts on other branches are skipped.
+If you set `"apply": true`, use `agents-cleanup check` to preview, then `agents-cleanup` to apply.

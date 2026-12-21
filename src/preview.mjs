@@ -27,11 +27,11 @@ export function preview(opt) {
       renameSync(file, temp)
     } catch (error) {
       if (error.code !== 'ENOENT') throw error
-      throw Error('Missing preview. Run the same command without --apply first.')
+      throw Error('Missing preview. Run agents-cleanup check with the same options first.')
     }
     try {
       if (readFileSync(temp, 'utf8') !== digest)
-        throw Error('Plan changed. Preview again without --apply.')
+        throw Error('Plan changed. Run agents-cleanup check again with the same options.')
     } finally {
       unlinkSync(temp)
     }

@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
 import { parseArgs, styleText } from 'node:util'
 import { cleanRepositories } from './git.mjs'
 import { preview } from './preview.mjs'
@@ -26,18 +29,29 @@ export async function main(args = process.argv.slice(2)) {
 }
 
 function parseOptions(args) {
-  if (!args.length) usage()
+  const command = ['check', 'apply'].includes(args[0]) ? args[0] : undefined
   const gitActions = ['worktrees', 'branches', 'checkout', 'stashes']
   const flags = [...gitActions, 'codex', 'claude', 'apply', 'force', 'soft', 'hardcore']
-  const { values: opt } = parseArgs({
-    args,
+  const { values: cli } = parseArgs({
+    args: command ? args.slice(1) : args,
     options: {
+      help: { type: 'boolean', short: 'h' },
       ...Object.fromEntries(flags.map((name) => [name, { type: 'boolean' }])),
       repo: { type: 'string', multiple: true },
       'repos-dir': { type: 'string', multiple: true },
       days: { type: 'string' },
     },
   })
+  if (cli.help) usage()
+  if (command === 'check' && cli.apply) usage('Cannot combine check with --apply.')
+  const config = readConfig(flags)
+  if (!config && !args.length) usage()
+  if (config && (cli.repo || cli['repos-dir'])) {
+    delete config.repo
+    delete config['repos-dir']
+  }
+  const opt = { ...config, ...cli }
+  if (command) opt.apply = command === 'apply'
   if (opt.repo && opt['repos-dir']) usage('Choose one repository selector.')
   if (opt['repos-dir']?.some((dir) => !dir)) usage('Expected a repository directory.')
   if (opt.soft && (opt.hardcore || opt.force))
@@ -63,6 +77,41 @@ function parseOptions(args) {
   if (opt.repo && (opt.codex || opt.claude))
     usage('Sessions are global. Run them separately from repository selectors.')
   return { ...opt, gitRequested }
+}
+
+function readConfig(flags) {
+  const file = 'agents-cleanup.json'
+  let config
+  try {
+    config = JSON.parse(readFileSync(file, 'utf8'))
+  } catch (error) {
+    if (error.code === 'ENOENT') return
+    throw Error(`${file}: ${error.message}`, { cause: error })
+  }
+  if (!config || typeof config !== 'object' || Array.isArray(config))
+    throw Error(`${file}: expected a JSON object.`)
+  const options = {}
+  for (const [key, value] of Object.entries(config)) {
+    if (flags.includes(key) && typeof value === 'boolean') {
+      if (value) options[key] = true
+    } else if (key === 'days' && Number.isInteger(value)) {
+      options.days = String(value)
+    } else if (key === 'repo' || key === 'repos-dir') {
+      const paths = Array.isArray(value) ? value : [value]
+      if (!paths.length) throw Error(`${file}: expected at least one path for ${key}.`)
+      options[key] = paths.map((path) => {
+        if (path === '~') return homedir()
+        if (typeof path === 'string') {
+          if (path.startsWith('~/')) return join(homedir(), path.slice(2))
+          if (isAbsolute(path)) return path
+        }
+        throw Error(`${file}: expected absolute paths or ~/ paths for ${key}.`)
+      })
+    } else {
+      throw Error(`${file}: unknown option or invalid value for ${key}.`)
+    }
+  }
+  return options
 }
 
 function createOutput(opt) {
@@ -138,8 +187,10 @@ function usage(error) {
   const title = (text) => styleText('bold', text)
   const row = (flag, text, color = 'cyan') => `  ${styleText(color, flag.padEnd(20))}${text}`
   console.log(`
-${title('./cleanup.mjs')} ${styleText('dim', '[actions] [options]')}
-${styleText('green', 'Preview by default')} · Add ${title('--apply')} to execute.
+${title('agents-cleanup')} ${styleText('dim', '[check|apply] [actions] [options]')}
+${styleText('green', 'Preview by default')} · Use apply or --apply to execute the last matching preview.
+Optional ./agents-cleanup.json (JSON) sets defaults. Use check to override apply: true.
+Use absolute paths or ~ for your home directory in repo and repos-dir in the configuration file.
 
 ${title('Actions')}
 ${row('--worktrees', 'Remove clean, unused worktrees and their merged branches')}
@@ -154,6 +205,7 @@ ${row('--repo PATH', 'Select a repo, including hidden ones (repeatable)')}
 ${row('--repos-dir PATH', 'Scan repos directly under PATH (repeatable)')}
 
 ${title('Options')}
+${row('-h, --help', 'Show help without reading configuration')}
 ${row('--days N', 'Minimum days (7 by default, 0 for all). Excludes checkout.')}
 ${row('--force', 'Allow dirty worktrees and unmerged branches', 'yellow')}
 ${row('--apply', 'Execute the last matching preview once', 'yellow')}

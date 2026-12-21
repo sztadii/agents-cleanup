@@ -16,15 +16,90 @@ import { fileURLToPath } from 'node:url'
 
 const cli = fileURLToPath(new URL('../cleanup.mjs', import.meta.url))
 
-test('no arguments show usage without running cleanup or accepting help flags', (t) => {
+test('no arguments without configuration and help flags show usage', (t) => {
   const { home, run } = fixture(t)
   const output = run(home, process.execPath, cli)
   assert.match(output, /Preview by default/)
   assert.match(output, /Actions[\s\S]*Repositories[\s\S]*Options[\s\S]*--soft[\s\S]*--hardcore\b/)
-  assert.doesNotMatch(output, /--help|planned|completed/)
+  assert.doesNotMatch(output, /planned|completed/)
   assert.ok(!output.includes('\x1b'))
-  for (const flag of ['--help', '-h', '--hard'])
-    assert.throws(() => run(home, process.execPath, cli, flag), /Unknown option/)
+  writeFileSync(join(home, 'agents-cleanup.json'), '{')
+  for (const flag of ['--help', '-h']) assert.equal(run(home, process.execPath, cli, flag), output)
+  assert.throws(() => run(home, process.execPath, cli, '--hard'), /Unknown option/)
+})
+
+test('configured actions default to preview and support explicit and configured apply', (t) => {
+  const { home, git, run, branches } = fixture(t)
+  const execute = (...args) => run(home, process.execPath, cli, ...args)
+  const file = join(home, 'agents-cleanup.json')
+  const config = { branches: true, 'repos-dir': ['~/workspace'], days: 0 }
+  writeFileSync(file, JSON.stringify(config))
+  git('branch', 'merged')
+  assert.match(execute(), /1 planned/)
+  assert.match(execute('apply'), /1 completed/)
+  assert.deepEqual(branches(), ['trunk'])
+  writeFileSync(file, JSON.stringify({ ...config, apply: true }))
+  git('branch', 'another')
+  assert.throws(() => execute(), /Missing preview/)
+  assert.throws(() => execute('check', '--apply'), /Cannot combine/)
+  assert.match(execute('check'), /1 planned/)
+  assert.match(execute(), /1 completed/)
+  assert.deepEqual(branches(), ['trunk'])
+})
+
+test('CLI selectors and days replace configured defaults', (t) => {
+  const { home, git, clean } = fixture(t)
+  git('branch', 'merged')
+  writeFileSync(
+    join(home, 'agents-cleanup.json'),
+    JSON.stringify({
+      branches: true,
+      'repos-dir': join(home, 'missing'),
+      days: 30,
+    }),
+  )
+  assert.match(clean(home), /1 planned/)
+  assert.match(clean(home, '--apply'), /1 completed/)
+})
+
+test('home shortcuts and absolute paths produce the same plan', (t) => {
+  const { home, repo, run } = fixture(t)
+  const file = join(home, 'agents-cleanup.json')
+  for (const [key, shortcut, absolute] of [
+    ['repo', '~/workspace/example repo', repo],
+    ['repos-dir', '~', home],
+  ]) {
+    writeFileSync(file, JSON.stringify({ [key]: shortcut, branches: true }))
+    assert.match(run(home, process.execPath, cli), /0 planned/)
+    writeFileSync(file, JSON.stringify({ [key]: absolute, branches: true }))
+    assert.match(run(home, process.execPath, cli, 'apply'), /0 completed/)
+  }
+})
+
+test('configuration rejects relative paths for every repository selector', (t) => {
+  const { home, repo, run } = fixture(t)
+  for (const config of [{ repo: '../repo' }, { 'repos-dir': [home, 'workspace'] }]) {
+    writeFileSync(join(home, 'agents-cleanup.json'), JSON.stringify(config))
+    assert.throws(() => run(home, process.execPath, cli, '--branches'), /expected absolute paths/)
+  }
+  writeFileSync(join(home, 'agents-cleanup.json'), JSON.stringify({ repo, branches: true }))
+  assert.match(run(home, process.execPath, cli), /0 planned/)
+})
+
+test('invalid configuration stops cleanup before scanning', (t) => {
+  const { home, run } = fixture(t)
+  for (const input of [
+    '{',
+    'null',
+    '[]',
+    '{"typo":true}',
+    '{"apply":"false"}',
+    '{"repo":[]}',
+    '{"days":false}',
+  ]) {
+    writeFileSync(join(home, 'agents-cleanup.json'), input)
+    assert.throws(() => run(home, process.execPath, cli, '--branches'), /agents-cleanup.json/)
+  }
 })
 
 test('Git actions outside a repository explain how to select one', (t) => {
