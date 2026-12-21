@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
@@ -105,6 +106,7 @@ function cleanRepository(root, { base, tip }, context) {
   const worktreeBranches = new Set()
   const repo = {
     worktreeBranches,
+    tip,
     primary,
     root,
     git,
@@ -139,27 +141,34 @@ function removeWorktrees(
       const detached = !t.branch && !git('for-each-ref', '--contains', t.HEAD, 'refs/heads')
       if (!opt.force && (dirty || detached))
         return report('Kept dirty or detached worktree', t.worktree)
+      const snapshot = checkoutSnapshot(g, t.worktree, true)
       const branch = t.branch?.slice(11) ?? 'detached HEAD'
       const warning = dirty ? ' · discards local or ignored files' : ''
-      action(`remove worktree ${t.worktree} (${branch} @ ${t.HEAD.slice(0, 10)})${warning}`, () => {
-        if (
-          busy(t.worktree) ||
-          g('rev-parse', 'HEAD') !== t.HEAD ||
-          g('rev-parse', '--symbolic-full-name', 'HEAD') !== (t.branch ?? 'HEAD') ||
-          realpathSync(t.worktree) !== t.worktree
-        )
-          throw Error(`Changed ${t.worktree}`)
-        git('worktree', 'remove', ...(opt.force ? ['--force'] : []), '--', t.worktree)
-        if (existsSync(t.worktree) || trees(git).some((item) => item.worktree === t.worktree))
-          throw Error(`Still present ${t.worktree}`)
-      })
+      action(
+        `remove worktree ${t.worktree} (${branch} @ ${t.HEAD.slice(0, 10)})${warning}`,
+        () => {
+          if (
+            busy(t.worktree) ||
+            g('rev-parse', 'HEAD') !== t.HEAD ||
+            g('rev-parse', '--symbolic-full-name', 'HEAD') !== (t.branch ?? 'HEAD') ||
+            realpathSync(t.worktree) !== t.worktree ||
+            checkoutSnapshot(g, t.worktree, true) !== snapshot
+          )
+            throw Error(`Changed ${t.worktree}`)
+          git('worktree', 'remove', ...(opt.force ? ['--force'] : []), '--', t.worktree)
+          if (existsSync(t.worktree) || trees(git).some((item) => item.worktree === t.worktree))
+            throw Error(`Still present ${t.worktree}`)
+        },
+        [],
+        [t.HEAD, snapshot],
+      )
       occupied.delete(t.branch)
       if (t.branch) worktreeBranches.add(t.branch)
     })
 }
 
 function switchBranch(
-  { root, primary, baseRef, occupied, git, base, branches },
+  { root, primary, baseRef, occupied, git, base, branches, tip },
   { opt, report, action },
 ) {
   if (!primary.branch) return report('Kept detached HEAD', primary.HEAD.slice(0, 10))
@@ -181,6 +190,7 @@ function switchBranch(
   ])
     if (existsSync(resolve(root, git('rev-parse', '--git-path', state))))
       throw Error(`Operation in progress at ${root}`)
+  const snapshot = checkoutSnapshot(git, root, false)
   action(
     discard
       ? `discard uncommitted changes on ${base} · keep local HEAD ${primary.HEAD.slice(0, 10)}`
@@ -188,7 +198,8 @@ function switchBranch(
     () => {
       if (
         git('rev-parse', 'HEAD') !== primary.HEAD ||
-        git('symbolic-ref', 'HEAD') !== primary.branch
+        git('symbolic-ref', 'HEAD') !== primary.branch ||
+        checkoutSnapshot(git, root, false) !== snapshot
       )
         throw Error('Checkout changed')
       if (discard) {
@@ -210,6 +221,7 @@ function switchBranch(
               `${line.startsWith('??') || line.startsWith('A') ? 'delete' : 'restore HEAD'} · ${line}`,
           )
       : [],
+    [primary.HEAD, snapshot, branches.find((line) => line.startsWith(`${baseRef} `)) ?? tip],
   )
   if (primary.branch !== baseRef) occupied.delete(primary.branch)
 }
@@ -241,6 +253,8 @@ function removeBranches(
           if (git('for-each-ref', '--format=%(refname)', ref).split('\n').includes(ref))
             throw Error(`Still present ${ref}`)
         },
+        [],
+        sha,
       )
     })
 }
@@ -252,10 +266,15 @@ function dropStashes(git, { old, attempt, action }) {
       const [sha, date, ...message] = line.split(' ')
       if (!sha || !old(Number(date) * 1000)) return
       const ref = `stash@{${entries.length - i - 1}}`
-      action(`drop ${ref} (${sha.slice(0, 10)}) · ${message.join(' ')}`, () => {
-        if (git('rev-parse', ref) !== sha) throw Error(`Changed ${ref}`)
-        git('stash', 'drop', ref)
-      })
+      action(
+        `drop ${ref} (${sha.slice(0, 10)}) · ${message.join(' ')}`,
+        () => {
+          if (git('rev-parse', ref) !== sha) throw Error(`Changed ${ref}`)
+          git('stash', 'drop', ref)
+        },
+        [],
+        sha,
+      )
     })
   })
 }
@@ -294,20 +313,38 @@ function checkoutStatus(git, ignored = false) {
   )
 }
 
-function busy(path) {
-  const output = execFileSync(
-    'lsof',
-    ['-a', '-u', String(process.getuid()), '-d', 'cwd', '-F0fn'],
-    {
-      encoding: 'utf8',
-      maxBuffer: 32 << 20,
-    },
+// A porcelain status alone cannot distinguish two edits to the same path.
+function checkoutSnapshot(git, root, ignored) {
+  const hash = createHash('sha256')
+  hash.update(git('diff', '--cached', '--raw', '--no-abbrev', '--no-renames', '-z'))
+  const status = git(
+    'status',
+    '--porcelain',
+    '-z',
+    '--no-renames',
+    '--untracked-files=all',
+    '--ignore-submodules=none',
+    ...(ignored ? ['--ignored=traditional'] : []),
   )
+  for (const line of status.split('\0')) {
+    if (!line) continue
+    const stat = lstatSync(join(root, line.slice(3)), { bigint: true, throwIfNoEntry: false })
+    hash.update(JSON.stringify(line))
+    if (stat) hash.update([stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':'))
+  }
+  return hash.digest('hex')
+}
+
+function busy(path) {
+  const output = execFileSync('lsof', ['-nP', '-u', String(process.getuid()), '-F0fn'], {
+    encoding: 'utf8',
+    maxBuffer: 32 << 20,
+  })
   const paths = output
     .split('\0')
     .filter((field) => field.startsWith('n'))
     .map((field) => field.slice(1))
-  if (!paths.includes(process.cwd())) throw Error('Cannot verify active directories')
+  if (!paths.includes(process.cwd())) throw Error('Cannot verify open files and active directories')
   return paths.some((dir) => dir === path || dir.startsWith(path + sep))
 }
 

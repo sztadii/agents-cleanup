@@ -1,10 +1,11 @@
 import { parseArgs, styleText } from 'node:util'
 import { cleanRepositories } from './git.mjs'
+import { preview } from './preview.mjs'
 import { cleanSessions } from './sessions.mjs'
 
 export async function main(args = process.argv.slice(2)) {
   const opt = parseOptions(args)
-  const output = createOutput(opt.apply)
+  const output = createOutput(opt)
   const cutoff = Date.now() - Number(opt.days) * 86400000
   const old = (time) => !Number(opt.days) || (time > 0 && time <= cutoff)
   const context = { opt, old, ...output }
@@ -60,26 +61,35 @@ function parseOptions(args) {
   return { ...opt, gitRequested }
 }
 
-function createOutput(apply) {
+function createOutput(opt) {
+  const { apply } = opt
+  const plan = preview(opt)
+  const queue = []
+  let groupName
+  function log(...args) {
+    if (apply) queue.push(() => console.log(...args))
+    else console.log(...args)
+  }
   let count = 0
   let errors = 0
-  const heading = (title) => console.log(`\n${styleText('bold', title)}`)
+  const heading = (title) => log(`\n${styleText('bold', title)}`)
   let pending
   let reports = 0
   function group(title, fn) {
+    groupName = title
     heading(title)
     pending = []
     attempt(fn)
-    if (pending) console.log('  No changes')
+    if (pending) log('  No changes')
     pending = undefined
   }
   function detail(...args) {
     if (pending) pending.push(args)
-    else console.log(...args)
+    else log(...args)
   }
   function flush() {
     if (!pending) return
-    for (const args of pending) console.log(...args)
+    for (const args of pending) log(...args)
     pending = undefined
   }
   function report(...args) {
@@ -102,15 +112,19 @@ function createOutput(apply) {
     attempt(fn)
     if (count + errors + reports === before) detail('    No changes')
   }
-  function action(label, run, paths = []) {
+  function action(label, run, paths = [], state) {
+    plan.record(groupName, label, paths, state)
     flush()
-    if (apply) run()
+    if (apply) queue.push(run)
     count++
-    console.log(`    ${apply ? styleText('green', '✓') : styleText('cyan', '→')}`, label)
-    for (const path of paths) console.log(`      ${path}`)
+    log(`    ${apply ? styleText('green', '✓') : styleText('cyan', '→')}`, label)
+    for (const path of paths) log(`      ${path}`)
   }
   function summary() {
+    if (errors && apply) throw Error('Scan failed. Nothing was applied.')
+    if (!errors) plan.verify()
     heading([count, apply ? 'completed' : 'planned', '·', errors, 'errors'].join(' '))
+    for (const run of queue) run()
   }
   return { heading, group, report, attempt, section, action, summary }
 }
@@ -138,7 +152,7 @@ ${row('--repos-dir PATH', 'Scan repos directly under PATH (repeatable)')}
 ${title('Options')}
 ${row('--days N', 'Minimum days (7 by default, 0 for all). Excludes checkout.')}
 ${row('--force', 'Allow dirty worktrees and unmerged branches', 'yellow')}
-${row('--apply', 'Execute the selected actions', 'yellow')}
+${row('--apply', 'Execute the last matching preview once', 'yellow')}
 
 ${row('--hardcore', 'All actions with --force --days 0 and orphan cleanup', ['bold', 'yellow'])}
                       Scans the current folder by default. Use --repo for Git only.

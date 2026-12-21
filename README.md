@@ -27,9 +27,18 @@ Add these entries to your `package.json` to run the CLI without a separate clone
 
 Run `npm install` and commit `package-lock.json`. Use `npm run cleanup` to preview and `npm run cleanup -- --apply` to execute.
 
-## Local usage
+## Preview and apply
 
-**Preview first.** Git scans refresh the default branch’s remote-tracking ref in both modes. Review the plan, then repeat with `--apply` to run cleanup.
+Run without `--apply` first. Review the plan, then repeat the same command in the same directory with `--apply`. Only the latest successful preview is valid, once. If the plan changes, cleanup stops before deleting anything. Preview again to continue.
+
+```sh
+./cleanup.mjs --worktrees
+./cleanup.mjs --worktrees --apply
+```
+
+Git scans refresh the default branch’s remote-tracking ref in both modes. The CLI stores a fingerprint of the plan in `~/.cache/agents-cleanup/preview`.
+
+## Local examples
 
 ```sh
 ./cleanup.mjs --repo ../repo-abc --worktrees
@@ -65,5 +74,7 @@ Git operations default to the current repository. Linked worktrees can be anywhe
 `--hardcore` runs all operations with `--force --days 0` and defaults to `--repos-dir .`. Override the age with `--days N`.
 
 **Sessions are global.** Even with `--repos-dir`, both profiles are scanned for inactive sessions and known orphaned files. Active sessions and open files are skipped. Use `--repo` for Git-only hardcore cleanup.
+
+Worktree removal and primary checkout cleanup skip directories where `lsof` detects an open file or working directory owned by the current user. An editor tab alone may not keep a file open.
 
 **Uncommitted changes can be lost.** On the default branch, hardcore also clears staged, unstaged and untracked changes in idle primary checkouts. It preserves ignored files and local commits there. Dirty primary checkouts on other branches are skipped.

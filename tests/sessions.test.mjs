@@ -187,6 +187,7 @@ test('failed Codex deletion preserves the transcript and related files', (t) => 
     join(home, 'codex'),
     '#!/bin/sh\nif [ "$2" = "--help" ]; then echo --force; exit 0; fi\nexit 1\n',
   )
+  run('--codex', '--days', '0')
   assert.throws(() => run('--codex', '--days', '0', '--apply'))
   assert.ok(existsSync(files[0]) && existsSync(related))
 })
@@ -214,6 +215,7 @@ test('hardcore preserves entire sessions with open transcripts, related files or
   }
   const fd = openSync(transcript, 'r')
   try {
+    run('--claude', '--days', '0')
     assert.match(run('--claude', '--days', '0', '--apply'), /0 completed/)
     assert.ok([transcript, result].every(existsSync))
   } finally {
@@ -302,6 +304,7 @@ test('only hardcore cleans orphaned Claude files and idle shell snapshots', (t) 
     mkdirSync(dirname(file), { recursive: true })
     writeFileSync(file, 'a')
   }
+  run('--claude', '--days', '0')
   assert.match(run('--claude', '--days', '0', '--apply'), /0 completed/)
   assert.match(run('--hardcore', '--days', '7'), /0 planned/)
   const preview = run('--hardcore')
@@ -310,12 +313,14 @@ test('only hardcore cleans orphaned Claude files and idle shell snapshots', (t) 
   assert.ok(orphaned.every(existsSync))
   const fd = openSync(orphaned[0], 'r')
   try {
+    run('--hardcore')
     assert.match(run('--hardcore', '--apply'), /1 completed/)
     assert.ok(orphaned.every(existsSync))
     assert.ok(!existsSync(snapshot))
   } finally {
     closeSync(fd)
   }
+  run('--hardcore')
   run('--hardcore', '--apply')
   assert.ok(!orphaned.some(existsSync))
   assert.ok(keep.every(existsSync))
@@ -335,6 +340,7 @@ test('Claude protects registered IDs without transcripts and snapshots while act
     mkdirSync(dirname(file), { recursive: true })
     writeFileSync(file, 'a')
   }
+  run('--hardcore')
   assert.match(run('--hardcore', '--apply'), /0 completed/)
   assert.ok(keep.every(existsSync))
 })
@@ -364,4 +370,16 @@ test('Codex protects indexed and unindexed sessions during orphan cleanup', (t) 
   run('--hardcore', '--apply')
   assert.ok(!remove.some(existsSync))
   assert.ok(keep.every(existsSync))
+})
+
+test('a changed Claude transcript blocks the entire preview', (t) => {
+  const { home, run } = fixture(t)
+  const project = join(home, 'claude-profile', 'projects', 'example')
+  mkdirSync(project, { recursive: true })
+  const paths = ids.slice(0, 2).map((id) => join(project, `${id}.jsonl`))
+  for (const path of paths) writeFileSync(path, 'first')
+  assert.match(run('--claude', '--days', '0'), /2 planned/)
+  writeFileSync(paths[1], 'other')
+  assert.throws(() => run('--claude', '--days', '0', '--apply'), /Plan changed/)
+  assert.ok(paths.every(existsSync))
 })

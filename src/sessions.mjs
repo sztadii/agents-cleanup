@@ -60,6 +60,7 @@ export function cleanSessions(provider, context) {
           `delete ${provider} session ${id}${suffix} (${bytes} bytes total)`,
           () => removeSession(profile, item, stat, entries),
           [path, ...files.map((file) => file.path)],
+          [updated, stat.dev, stat.ino, stat.mtimeMs, stat.ctimeMs, entries],
         )
       })
     }
@@ -100,6 +101,7 @@ function removeSession(profile, item, stat, entries) {
     fresh.updated !== updated ||
     now.ino !== stat.ino ||
     now.mtimeMs !== stat.mtimeMs ||
+    now.ctimeMs !== stat.ctimeMs ||
     realpathSync(path) !== path
   )
     throw Error(`Session changed ${id}`)
@@ -156,6 +158,7 @@ function cleanOrphans(profile, open, { action, attempt, old, report }) {
         removeSessionFiles(entries)
       },
       files.map((file) => file.path),
+      entries,
     )
   }
   for (const item of orphanCandidates(profile)) {
