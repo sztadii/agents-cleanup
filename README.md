@@ -44,6 +44,7 @@ Git scans refresh the default branch’s remote-tracking ref in both modes. The 
 ./cleanup.mjs --repo ../repo-abc --worktrees
 ./cleanup.mjs --codex --claude --days 14
 ./cleanup.mjs --repo ../repo-abc --branches --force
+./cleanup.mjs --soft
 ./cleanup.mjs --hardcore --repos-dir ~/projects --repos-dir ~/company-xyz
 ```
 
@@ -69,12 +70,15 @@ Git operations default to the current repository. Linked worktrees can be anywhe
 - `--days N` sets the minimum age (default 7, 0 disables). Checkout ignores age.
 - `--force` allows dirty worktrees and unmerged branches to be removed.
 
-## Hardcore mode
+## Cleanup modes
 
-`--hardcore` runs all operations with `--force --days 0` and defaults to `--repos-dir .`. Override the age with `--days N`.
+Both modes scan repositories directly under the current directory by default. Use `--repos-dir` to select other directories or `--repo` for Git-only cleanup. Override the minimum age with `--days N`.
 
-**Sessions are global.** Even with `--repos-dir`, both profiles are scanned for inactive sessions and known orphaned files. Active sessions and open files are skipped. Use `--repo` for Git-only hardcore cleanup.
+- `--soft` removes clean, unused linked worktrees, local branches merged into the default branch on `origin`, and inactive sessions. The default minimum age is 7 days. It cannot be combined with `--force` or `--hardcore`.
+- `--hardcore` runs all actions with `--force --days 0` and also removes known orphaned session files.
+
+**Sessions are global.** Both modes scan Codex and Claude Code profiles unless you use `--repo`. Active sessions and open files are skipped.
 
 Worktree removal and primary checkout cleanup skip directories where `lsof` detects an open file or working directory owned by the current user. An editor tab alone may not keep a file open.
 
-**Uncommitted changes can be lost.** On the default branch, hardcore also clears staged, unstaged and untracked changes in idle primary checkouts. It preserves ignored files and local commits there. Dirty primary checkouts on other branches are skipped.
+**Uncommitted changes can be lost.** On the default branch, `--hardcore` also clears staged, unstaged and untracked changes in idle primary checkouts. It preserves ignored files and local commits there. Dirty primary checkouts on other branches are skipped.

@@ -106,6 +106,19 @@ test('Codex skips parents, active and pinned threads and invokes deletion by exa
   assert.deepEqual(files.map(existsSync), [false, true, true, true, true])
 })
 
+test('soft removes stale sessions and skips missing profiles', (t) => {
+  const { home, run } = fixture(t, { claudeOnly: true })
+  const dir = join(home, 'claude-profile', 'projects', 'example')
+  mkdirSync(dir, { recursive: true })
+  const files = ids.slice(0, 2).map((id) => join(dir, `${id}.jsonl`))
+  for (const file of files) writeFileSync(file, '')
+  const old = new Date(Date.now() - 8 * 86400000)
+  utimesSync(files[0], old, old)
+  assert.match(run('--soft'), /1 planned/)
+  run('--soft', '--apply')
+  assert.deepEqual(files.map(existsSync), [false, true])
+})
+
 test('hardcore includes both profiles, respects age and preserves protected sessions', (t) => {
   const { home, run } = fixture(t)
   const files = createCodexProfile(home)

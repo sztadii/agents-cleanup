@@ -20,10 +20,10 @@ test('no arguments show usage without running cleanup or accepting help flags', 
   const { home, run } = fixture(t)
   const output = run(home, process.execPath, cli)
   assert.match(output, /Preview by default/)
-  assert.match(output, /Actions[\s\S]*Repositories[\s\S]*Options[\s\S]*--hardcore/)
+  assert.match(output, /Actions[\s\S]*Repositories[\s\S]*Options[\s\S]*--soft[\s\S]*--hardcore\b/)
   assert.doesNotMatch(output, /--help|planned|completed/)
   assert.ok(!output.includes('\x1b'))
-  for (const flag of ['--help', '-h'])
+  for (const flag of ['--help', '-h', '--hard'])
     assert.throws(() => run(home, process.execPath, cli, flag), /Unknown option/)
 })
 
@@ -163,6 +163,30 @@ test('explicit checkout in the current repo keeps the starting branch', (t) => {
 test('rejects the removed --reset flag even with --force', (t) => {
   const { home, clean } = fixture(t)
   assert.throws(() => clean(home, '--reset', '--force', '--apply'), /Unknown option.*--reset/)
+})
+
+test('soft removes clean worktrees and merged branches without forcing cleanup', (t) => {
+  const { home, repo, tree, git, clean, branches, run } = fixture(t)
+  git('worktree', 'add', '-b', 'linked', tree)
+  git('branch', 'merged')
+  git('switch', '-c', 'unique')
+  git('commit', '--allow-empty', '-m', 'Unmerged')
+  git('switch', '-c', 'current')
+  writeFileSync(join(repo, 'file'), 'saved')
+  git('stash', 'push')
+  assert.match(run(home, process.execPath, cli, '--repo', repo, '--soft'), /0 planned/)
+  for (const flag of ['--hardcore', '--force'])
+    assert.throws(() => clean(home, '--soft', flag), /cannot be combined/)
+  const dirty = join(tree, 'unsaved')
+  writeFileSync(dirty, 'keep')
+  assert.match(clean(home, '--soft'), /1 planned/)
+  rmSync(dirty)
+  assert.match(clean(home, '--soft'), /3 planned/)
+  clean(home, '--soft', '--apply')
+  assert.ok(!existsSync(tree))
+  assert.deepEqual(branches(), ['current', 'trunk', 'unique'])
+  assert.equal(git('branch', '--show-current'), 'current')
+  assert.ok(git('stash', 'list'))
 })
 
 test('hardcore discards default branch edits without moving local HEAD', (t) => {

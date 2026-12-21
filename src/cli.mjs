@@ -28,7 +28,7 @@ export async function main(args = process.argv.slice(2)) {
 function parseOptions(args) {
   if (!args.length) usage()
   const gitActions = ['worktrees', 'branches', 'checkout', 'stashes']
-  const flags = [...gitActions, 'codex', 'claude', 'apply', 'force', 'hardcore']
+  const flags = [...gitActions, 'codex', 'claude', 'apply', 'force', 'soft', 'hardcore']
   const { values: opt } = parseArgs({
     args,
     options: {
@@ -40,17 +40,21 @@ function parseOptions(args) {
   })
   if (opt.repo && opt['repos-dir']) usage('Choose one repository selector.')
   if (opt['repos-dir']?.some((dir) => !dir)) usage('Expected a repository directory.')
-  if (opt.hardcore) {
+  if (opt.soft && (opt.hardcore || opt.force))
+    usage('--soft cannot be combined with --hardcore or --force.')
+  if (opt.soft || opt.hardcore) {
     opt.worktrees = true
     opt.branches = true
-    opt.checkout = true
-    opt.force = true
-    opt.stashes = true
     if (!opt.repo) {
       opt['repos-dir'] ??= ['.']
       opt.codex = true
       opt.claude = true
     }
+  }
+  if (opt.hardcore) {
+    opt.checkout = true
+    opt.force = true
+    opt.stashes = true
   }
   opt.days ??= opt.hardcore ? '0' : '7'
   const gitRequested = gitActions.some((key) => opt[key])
@@ -154,9 +158,10 @@ ${row('--days N', 'Minimum days (7 by default, 0 for all). Excludes checkout.')}
 ${row('--force', 'Allow dirty worktrees and unmerged branches', 'yellow')}
 ${row('--apply', 'Execute the last matching preview once', 'yellow')}
 
+${row('--soft', 'Clean unused worktrees, merged branches and inactive sessions')}
 ${row('--hardcore', 'All actions with --force --days 0 and orphan cleanup', ['bold', 'yellow'])}
-                      Scans the current folder by default. Use --repo for Git only.
-                      ${styleText('yellow', 'Can discard default-branch edits and unmerged commits.')}
+                      Both modes scan the current folder by default. Use --repo for Git only.
+                      ${styleText('yellow', '--hardcore can discard default-branch edits and unmerged commits.')}
 
 ${title('Example')}  ${styleText('cyan', './cleanup.mjs --repo ../repo-abc --worktrees --days 14')}
 `)

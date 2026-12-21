@@ -27,10 +27,11 @@ export function cleanSessions(provider, context) {
     action,
     attempt,
     report,
-    opt: { apply, hardcore },
+    opt: { apply, hardcore, soft },
   } = context
   const profile = openProfile(provider)
-  if (hardcore && !existsSync(profile.home)) return report('Profile not found', profile.home)
+  if ((hardcore || soft) && !existsSync(profile.home))
+    return report('Profile not found', profile.home)
   profile.home = realpathSync(profile.home)
   const items = profile.inventory(profile.home)
   if (apply && items.length) checkSupport(profile)
