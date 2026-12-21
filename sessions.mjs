@@ -1,0 +1,270 @@
+import { execFileSync } from 'node:child_process'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join, resolve, sep } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { isDeepStrictEqual } from 'node:util'
+import {
+  claudeSnapshots,
+  orphanCandidates,
+  removeSessionFiles,
+  rolloutIds,
+  sessionFiles,
+  uuid,
+} from './session-files.mjs'
+
+export function cleanSessions(provider, context) {
+  const {
+    old,
+    action,
+    attempt,
+    report,
+    opt: { apply, hardcore },
+  } = context
+  const profile = openProfile(provider)
+  if (hardcore && !existsSync(profile.home)) return report('Profile not found', profile.home)
+  profile.home = realpathSync(profile.home)
+  const items = profile.inventory(profile.home)
+  if (apply && items.length) checkSupport(profile)
+  const open = items.length || hardcore ? openFiles() : new Set()
+  if (hardcore)
+    context.section('Previously orphaned files', () => cleanOrphans(profile, open, context))
+  context.section('Sessions and related files', () => {
+    const byId = Map.groupBy(items, (item) => item.id)
+    for (const item of items) {
+      attempt(() => {
+        const { id, path, updated } = item
+        if (!uuid.test(id) || realpathSync(path) !== path) return
+        if (byId.get(id).length !== 1) throw Error(`Ambiguous session ${id}`)
+        const stat = statSync(path)
+        if (!stat.isFile() || !old(Math.max(updated, stat.mtimeMs))) return
+
+        const entries = sessionFiles(profile, item)
+        if (inUse(open, profile, item, stat, entries)) return report('Kept active session', id)
+        const files = entries.filter((entry) => !entry.directory)
+        if (files.some((file) => !old(file.mtimeMs)))
+          return report('Kept recently updated session', id)
+        const bytes = files.reduce((total, file) => total + file.size, stat.size)
+        const suffix = files.length
+          ? ` + ${files.length} related file${files.length === 1 ? '' : 's'}`
+          : ''
+        action(
+          `delete ${provider} session ${id}${suffix} (${bytes} bytes total)`,
+          () => removeSession(profile, item, stat, entries),
+          [path, ...files.map((file) => file.path)],
+        )
+      })
+    }
+  })
+}
+
+function openProfile(provider) {
+  const isCodex = provider === 'codex'
+  const home = resolve(
+    isCodex
+      ? process.env.CODEX_HOME || join(homedir(), '.codex')
+      : process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'),
+  )
+  const inventory = isCodex ? codex : claude
+  return { provider, isCodex, home, inventory }
+}
+
+function checkSupport({ isCodex }) {
+  if (
+    isCodex &&
+    !execFileSync('codex', ['delete', '--help'], { encoding: 'utf8' }).includes('--force')
+  )
+    throw Error('Unsupported codex delete')
+}
+
+function removeSession(profile, item, stat, entries) {
+  const { inventory, home, isCodex } = profile
+  const { id, path, updated } = item
+  const open = openFiles()
+  const matches = inventory(home).filter((row) => row.id === id)
+  const fresh = matches[0]
+  if (inUse(open, profile, item, stat, entries)) throw Error(`Session became active ${id}`)
+  const now = statSync(path)
+  if (
+    matches.length !== 1 ||
+    fresh.path !== path ||
+    !isDeepStrictEqual(entries, sessionFiles(profile, item)) ||
+    fresh.updated !== updated ||
+    now.ino !== stat.ino ||
+    now.mtimeMs !== stat.mtimeMs ||
+    realpathSync(path) !== path
+  )
+    throw Error(`Session changed ${id}`)
+  if (isCodex) {
+    execFileSync('codex', ['delete', '--force', id], {
+      env: { ...process.env, CODEX_HOME: home },
+      stdio: 'pipe',
+    })
+    if (inventory(home).some((row) => row.id === id)) throw Error(`Session remains ${id}`)
+  } else unlinkSync(path)
+  if (existsSync(path)) throw Error(`Transcript remains ${path}`)
+  if (entries.length) {
+    try {
+      const busy = inUse(openFiles(), profile, item, stat, entries)
+      const active = isCodex ? activeCodexSessions(home) : activeClaudeSessions(home)
+      if (busy || active.has(id)) throw Error('Session files became active')
+      removeSessionFiles(entries)
+    } catch (error) {
+      throw Error(`Session ${id} deleted, related file cleanup incomplete: ${error.message}`)
+    }
+  }
+}
+
+function protectedIds({ home, isCodex }) {
+  if (!isCodex) {
+    const active = activeClaudeSessions(home)
+    for (const item of claude(home, new Set())) active.add(item.id)
+    return active
+  }
+  const ids = activeCodexSessions(home)
+  for (const row of read(stateDatabase(home), 'SELECT id FROM threads')) ids.add(row.id)
+  for (const id of rolloutIds(home)) ids.add(id)
+  return ids
+}
+
+function cleanOrphans(profile, open, { action, attempt, old, report }) {
+  const protectedSessions = protectedIds(profile)
+  function plan(item, entries) {
+    const { id } = item
+    const files = entries.filter((entry) => !entry.directory)
+    if (!files.length || files.some((file) => !old(file.mtimeMs))) return
+    const label = id ?? 'shell snapshots'
+    if (inUse(open, profile, item, null, entries)) return report('Kept busy files', label)
+    const count = `${files.length} file${files.length === 1 ? '' : 's'}`
+    action(
+      `delete orphaned ${profile.provider} ${label} (${count})`,
+      () => {
+        const busy = inUse(openFiles(), profile, item, null, entries)
+        const current = protectedIds(profile)
+        if (busy || (id ? current.has(id) : current.size))
+          throw Error(`Session became active: ${label}`)
+        if (id && !isDeepStrictEqual(entries, sessionFiles(profile, item)))
+          throw Error(`Session files changed: ${id}`)
+        removeSessionFiles(entries)
+      },
+      files.map((file) => file.path),
+    )
+  }
+  for (const item of orphanCandidates(profile)) {
+    if (!protectedSessions.has(item.id)) attempt(() => plan(item, sessionFiles(profile, item)))
+  }
+  if (!profile.isCodex && !protectedSessions.size)
+    plan(
+      {},
+      claudeSnapshots(profile.home).filter((entry) => old(entry.mtimeMs)),
+    )
+}
+
+function stateDatabase(home) {
+  const databases = readdirSync(home).filter((file) => /^state_\d+\.sqlite$/.test(file))
+  if (databases.length !== 1) throw Error('Cannot identify Codex state database')
+  return join(home, databases[0])
+}
+
+function codex(home) {
+  const db = stateDatabase(home)
+  const active = activeCodexSessions(home)
+  return read(
+    db,
+    `SELECT id, rollout_path AS path, updated_at * 1000 AS updated FROM threads
+    WHERE is_pinned = 0 AND attached_thread_parent_id IS NULL
+    AND NOT EXISTS (SELECT 1 FROM thread_spawn_edges WHERE parent_thread_id = threads.id)
+    AND NOT EXISTS (SELECT 1 FROM threads child WHERE child.attached_thread_parent_id = threads.id)`,
+  ).filter(
+    ({ id, path }) =>
+      !active.has(id) &&
+      path.endsWith(`-${id}.jsonl`) &&
+      ['sessions', 'archived_sessions'].some((dir) => path.startsWith(join(home, dir) + sep)),
+  )
+}
+
+function activeCodexSessions(home) {
+  const desktop = join(home, 'sqlite', 'codex.db')
+  const turns = read(desktop, 'SELECT thread_id FROM active_chat_turns')
+  return new Set([process.env.CODEX_THREAD_ID, ...turns.map((row) => row.thread_id)])
+}
+
+function activeClaudeSessions(home) {
+  const registry = join(home, 'sessions')
+  const active = new Set()
+  if (process.env.CLAUDE_CODE_SESSION_ID) active.add(process.env.CLAUDE_CODE_SESSION_ID)
+  if (!existsSync(registry)) return active
+  for (const name of readdirSync(registry)) {
+    if (!name.endsWith('.json')) continue
+    let record
+    try {
+      record = JSON.parse(readFileSync(join(registry, name), 'utf8'))
+    } catch (error) {
+      if (error.code === 'ENOENT') continue
+      throw error
+    }
+    const pid = record.pid ?? Number(name.slice(0, -5))
+    if (Number.isSafeInteger(pid) && pid > 0) {
+      try {
+        process.kill(pid, 0)
+      } catch (error) {
+        if (error.code === 'ESRCH') continue
+        if (error.code !== 'EPERM') throw error
+      }
+    }
+    if (!uuid.test(record.sessionId)) throw Error(`Cannot identify Claude session in ${name}`)
+    active.add(record.sessionId)
+  }
+  return active
+}
+
+function claude(home, active = activeClaudeSessions(home)) {
+  const projects = join(home, 'projects')
+  const items = []
+  if (!existsSync(projects)) return items
+  for (const dir of readdirSync(projects, { withFileTypes: true })) {
+    if (!dir.isDirectory()) continue
+    const project = join(projects, dir.name)
+    for (const file of readdirSync(project, { withFileTypes: true })) {
+      if (!file.name.endsWith('.jsonl')) continue
+      if (!file.isFile()) throw Error(`Unexpected Claude transcript: ${file.name}`)
+      const id = file.name.slice(0, -6)
+      if (uuid.test(id) && !active.has(id))
+        items.push({ id, path: join(project, file.name), updated: 0 })
+    }
+  }
+  return items
+}
+
+function read(path, sql) {
+  const db = new DatabaseSync(path, { readOnly: true })
+  try {
+    return db.prepare(sql).all()
+  } finally {
+    db.close()
+  }
+}
+
+function inUse(open, profile, item, stat, entries) {
+  const busy = ({ dev, ino }) => open.has(`${dev.toString(16)}:${ino}`)
+  if ((stat && busy(stat)) || entries.some(busy)) return true
+  if (!profile.isCodex) return false
+  const lock = statSync(join(profile.home, 'thread-writer-locks', `${item.id}.lock`), {
+    throwIfNoEntry: false,
+  })
+  return lock && busy(lock)
+}
+
+function openFiles() {
+  const output = execFileSync('lsof', ['-nP', '-u', String(process.getuid()), '-F0fDi'], {
+    encoding: 'utf8',
+    maxBuffer: 64 << 20,
+  })
+  const files = new Set()
+  for (const [, device, inode] of output.matchAll(/\0D0x([\da-f]+)\0i(\d+)\0/gi)) {
+    files.add(`${device.toLowerCase()}:${inode}`)
+  }
+  const cwd = statSync('.')
+  if (!files.has(`${cwd.dev.toString(16)}:${cwd.ino}`)) throw Error('Cannot verify open files')
+  return files
+}

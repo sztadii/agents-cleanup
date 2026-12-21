@@ -1,0 +1,21 @@
+{
+  "name": "agents-cleanup",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "agents-cleanup": "./cleanup.mjs"
+  },
+  "engines": {
+    "node": ">=24.2.0"
+  },
+  "scripts": {
+    "start": "node cleanup.mjs",
+    "format": "biome format --write .",
+    "check": "biome check .",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11"
+  }
+}
