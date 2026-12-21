@@ -23,3 +23,31 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
+
+  release:
+    needs: check
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency: release-main
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check for the first manual release
+        id: initial
+        run: echo "tag=$(git tag --merged HEAD --list v0.0.1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v6
+        if: steps.initial.outputs.tag != ''
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+        if: steps.initial.outputs.tag != ''
+      - name: Publish GitHub release
+        if: steps.initial.outputs.tag != ''
+        run: npm run release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

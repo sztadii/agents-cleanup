@@ -17,9 +17,14 @@
     "start": "node cleanup.mjs",
     "format": "biome format --write .",
     "check": "biome check .",
-    "test": "node --test"
+    "test": "node --test",
+    "release": "semantic-release"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.11"
+    "@biomejs/biome": "2.6.11",
+    "@semantic-release/commit-analyzer": "13.0.1",
+    "@semantic-release/github": "12.0.11",
+    "@semantic-release/release-notes-generator": "14.1.1",
+    "semantic-release": "25.0.9"
   }
 }
