@@ -98,12 +98,64 @@ test('an invalid Codex desktop database blocks session deletion', (t) => {
   assert.ok(files.every(existsSync))
 })
 
-test('Codex skips parents, active and pinned threads and invokes deletion by exact UUID', (t) => {
+test('Codex protects attached threads, their parents, active and pinned threads', (t) => {
   const { home, run } = fixture(t)
   const files = createCodexProfile(home)
   assert.match(run('--codex', '--days', '0'), /1 planned/)
   run('--codex', '--days', '0', '--apply')
   assert.deepEqual(files.map(existsSync), [false, true, true, true, true])
+})
+
+for (const mode of ['--codex', '--soft', '--hardcore']) {
+  test(`${mode} previews and deletes nested Codex subagents before their parents`, (t) => {
+    const { home, run } = fixture(t)
+    const files = createCodexProfile(home)
+    const db = new DatabaseSync(join(home, 'state_5.sqlite'))
+    db.exec('UPDATE threads SET attached_thread_parent_id = NULL')
+    db.prepare('INSERT INTO thread_spawn_edges VALUES (?, ?)').run(ids[0], ids[2])
+    db.close()
+
+    const old = new Date(Date.now() - 8 * 86400000)
+    for (const file of files) utimesSync(file, old, old)
+    const preview = run(mode)
+    assert.deepEqual(
+      [...preview.matchAll(/delete codex session (\S+)/g)].map((m) => m[1]),
+      [ids[4], ids[2], ids[0]],
+    )
+    assert.ok(files.every(existsSync))
+    assert.match(run(mode, '--apply'), /3 completed/)
+    assert.deepEqual(files.map(existsSync), [false, true, false, true, false])
+    assert.match(run(mode), /0 planned/)
+  })
+}
+
+test('soft keeps the parent of a recent subagent until both are old enough', (t) => {
+  const { home, run } = fixture(t)
+  const files = createCodexProfile(home)
+  const db = new DatabaseSync(join(home, 'state_5.sqlite'))
+  db.exec('UPDATE threads SET attached_thread_parent_id = NULL')
+  db.close()
+  const old = new Date(Date.now() - 8 * 86400000)
+  utimesSync(files[2], old, old)
+  assert.match(run('--soft'), /0 planned/)
+  utimesSync(files[4], old, old)
+  assert.match(run('--soft'), /2 planned/)
+  assert.match(run('--soft', '--apply'), /2 completed/)
+  assert.deepEqual(files.map(existsSync), [true, true, false, true, false])
+})
+
+test('hardcore keeps a parent when one subagent is active', (t) => {
+  const { home, run } = fixture(t)
+  const files = createCodexProfile(home)
+  const db = new DatabaseSync(join(home, 'state_5.sqlite'))
+  const edge = db.prepare('INSERT INTO thread_spawn_edges VALUES (?, ?)')
+  edge.run(ids[0], ids[1])
+  edge.run(ids[0], ids[2])
+  db.exec('UPDATE threads SET attached_thread_parent_id = NULL')
+  db.close()
+  assert.match(run('--hardcore'), /2 planned/)
+  assert.match(run('--hardcore', '--apply'), /2 completed/)
+  assert.deepEqual(files.map(existsSync), [true, true, false, true, false])
 })
 
 test('soft removes stale sessions and skips missing profiles', (t) => {
@@ -266,8 +318,8 @@ function createCodexProfile(home) {
   desktop.close()
   const db = new DatabaseSync(join(home, 'state_5.sqlite'))
   db.exec(`CREATE TABLE threads(id TEXT, rollout_path TEXT, updated_at INTEGER, is_pinned INTEGER, attached_thread_parent_id TEXT);
-    CREATE TABLE thread_spawn_edges(parent_thread_id TEXT);`)
-  db.prepare('INSERT INTO thread_spawn_edges VALUES (?)').run(ids[2])
+    CREATE TABLE thread_spawn_edges(parent_thread_id TEXT, child_thread_id TEXT);`)
+  db.prepare('INSERT INTO thread_spawn_edges VALUES (?, ?)').run(ids[2], ids[4])
   const files = ids.map((id, i) => {
     const path = join(home, 'sessions', `rollout-${id}.jsonl`)
     writeFileSync(path, '')
@@ -287,8 +339,10 @@ const {DatabaseSync} = require('node:sqlite')
 const [, , command, flag, id] = process.argv
 if (command !== 'delete') process.exit(1)
 if (flag === '--help') { console.log('--force'); process.exit(0) }
-if (flag !== '--force' || id !== '${ids[0]}') process.exit(1)
+if (flag !== '--force' || !${JSON.stringify(ids)}.includes(id)) process.exit(1)
 const db = new DatabaseSync('state_5.sqlite')
+if (db.prepare('SELECT 1 FROM thread_spawn_edges WHERE parent_thread_id = ?').get(id)) process.exit(1)
+db.prepare('DELETE FROM thread_spawn_edges WHERE child_thread_id = ?').run(id)
 db.prepare('DELETE FROM threads WHERE id = ?').run(id)
 require('node:fs').unlinkSync('sessions/rollout-' + id + '.jsonl')
 `,
@@ -393,6 +447,46 @@ test('a changed Claude transcript blocks the entire preview', (t) => {
   for (const path of paths) writeFileSync(path, 'first')
   assert.match(run('--claude', '--days', '0'), /2 planned/)
   writeFileSync(paths[1], 'other')
-  assert.throws(() => run('--claude', '--days', '0', '--apply'), /Plan changed/)
+  assert.throws(() => run('apply', '--claude', '--days', '0'), /Plan changed/)
   assert.ok(paths.every(existsSync))
+})
+
+test('catalog repair ignores config and protects live, remote, recent and recoverable sessions', (t) => {
+  const { home, run } = fixture(t)
+  const files = createCodexProfile(home)
+  writeFileSync(join(home, 'agents-cleanup.json'), '{"hardcore":true,"apply":true}')
+  const db = new DatabaseSync(join(home, 'sqlite', 'codex.db'))
+  t.after(() => db.close())
+  db.exec(`CREATE TABLE local_thread_catalog(host_id TEXT, thread_id TEXT,
+    observation_sequence INTEGER, source_updated_at REAL, missing_candidate INTEGER DEFAULT 0)`)
+  const add = db.prepare('INSERT INTO local_thread_catalog VALUES (?, ?, 1, ?, 0)')
+  const orphan = ids[0].replace(/^0/, 'a')
+  const archived = ids[0].replace(/^0/, 'b')
+  const history = ids[0].replace(/^0/, 'c')
+  const recent = ids[0].replace(/^0/, 'd')
+  for (const id of [...ids, orphan, archived, history]) add.run('local', id, 1)
+  add.run('remote', orphan, 1)
+  add.run('local', recent, Date.now() / 1000)
+  mkdirSync(join(home, 'archived_sessions'))
+  writeFileSync(join(home, 'archived_sessions', `rollout-${archived}.jsonl`), '')
+  const store = new DatabaseSync(join(home, 'thread_history_1.sqlite'))
+  store.exec('CREATE TABLE thread_turns(thread_id TEXT); CREATE TABLE thread_items(thread_id TEXT)')
+  store.prepare('INSERT INTO thread_items VALUES (?)').run(history)
+  store.close()
+  const marked = () =>
+    db
+      .prepare(
+        'SELECT thread_id FROM local_thread_catalog WHERE missing_candidate = 1 ORDER BY thread_id',
+      )
+      .all()
+      .map((row) => row.thread_id)
+  assert.throws(() => run('--codex-catalog', '--hardcore'), /only supports/)
+  assert.match(run('--codex-catalog'), /mark 1 missing/)
+  assert.deepEqual(marked(), [])
+  run('--codex-catalog', '--apply')
+  assert.deepEqual(marked(), [orphan])
+  assert.ok(files.every(existsSync))
+  assert.match(run('--codex-catalog'), /0 planned/)
+  run('--codex', '--days', '0', '--apply')
+  assert.deepEqual(marked(), [ids[0], orphan, recent])
 })

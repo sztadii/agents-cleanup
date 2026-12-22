@@ -35,6 +35,7 @@ function parseOptions(args) {
   const { values: cli } = parseArgs({
     args: command ? args.slice(1) : args,
     options: {
+      'codex-catalog': { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
       ...Object.fromEntries(flags.map((name) => [name, { type: 'boolean' }])),
       repo: { type: 'string', multiple: true },
@@ -44,15 +45,22 @@ function parseOptions(args) {
   })
   if (cli.help) usage()
   if (command === 'check' && cli.apply) usage('Cannot combine check with --apply.')
-  const config = readConfig(flags)
+  const catalogOnly = cli['codex-catalog']
+  if (
+    catalogOnly &&
+    Object.keys(cli).some((key) => !['codex-catalog', 'apply', 'days'].includes(key))
+  )
+    usage('--codex-catalog only supports --days and --apply.')
+  const config = catalogOnly ? undefined : readConfig(flags)
   if (!config && !args.length) usage()
   if (config && (cli.repo || cli['repos-dir'])) {
     delete config.repo
     delete config['repos-dir']
   }
   const opt = { ...config, ...cli }
+  if (catalogOnly) opt.codex = true
   if (command) opt.apply = command === 'apply'
-  if (config?.apply && opt.apply) opt.directApply = true
+  if (cli.apply || (config?.apply && opt.apply)) opt.directApply = true
   if (opt.repo && opt['repos-dir']) usage('Choose one repository selector.')
   if (opt['repos-dir']?.some((dir) => !dir)) usage('Expected a repository directory.')
   if (opt.soft && (opt.hardcore || opt.force))
@@ -189,7 +197,7 @@ function usage(error) {
   const row = (flag, text, color = 'cyan') => `  ${styleText(color, flag.padEnd(20))}${text}`
   console.log(`
 ${title('agents-cleanup')} ${styleText('dim', '[check|apply] [actions] [options]')}
-${styleText('green', 'Preview by default')} · Use apply or --apply to execute the last matching preview.
+${styleText('green', 'Preview by default')} · Use --apply to run immediately or the apply command to verify the last preview.
 Setting "apply": true in ./agents-cleanup.json skips preview verification. Use check to preview only.
 Use absolute paths or ~ for your home directory in repo and repos-dir in the configuration file.
 
@@ -199,6 +207,7 @@ ${row('--branches', 'Delete local branches merged into the default branch')}
 ${row('--checkout', 'Switch a clean checkout to the default branch')}
 ${row('--stashes', 'Drop stash entries')}
 ${row('--codex', 'Delete inactive Codex sessions and related files globally')}
+${row('--codex-catalog', 'Mark missing local sessions in the desktop catalog only (ignores config)')}
 ${row('--claude', 'Delete inactive Claude sessions and related files globally')}
 
 ${title('Repositories')}
@@ -209,7 +218,7 @@ ${title('Options')}
 ${row('-h, --help', 'Show help without reading configuration')}
 ${row('--days N', 'Minimum days (7 by default, 0 for all). Excludes checkout.')}
 ${row('--force', 'Allow dirty worktrees and unmerged branches', 'yellow')}
-${row('--apply', 'Execute the last matching preview once', 'yellow')}
+${row('--apply', 'Run immediately without verifying a preview', 'yellow')}
 
 ${row('--soft', 'Clean unused worktrees, merged branches and inactive sessions')}
 ${row('--hardcore', 'All actions with --force --days 0 and orphan cleanup', ['bold', 'yellow'])}

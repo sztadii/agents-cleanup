@@ -476,7 +476,7 @@ function fixture(t) {
     }).trim()
   const git = (...args) => run(repo, 'git', ...args)
   const clean = (cwd, ...args) =>
-    run(cwd, process.execPath, cli, '--repo', repo, '--days', '0', ...args)
+    run(cwd, process.execPath, cli, ...args, '--repo', repo, '--days', '0')
   const branches = () => git('branch', '--format=%(refname:short)').split('\n')
 
   run(home, 'git', 'init', '-b', 'trunk', repo)
@@ -510,19 +510,29 @@ test('open file descriptors protect linked and primary checkouts even in hardcor
   assert.match(clean(home, '--hardcore'), /3 planned/)
 })
 
+test('--apply runs hardcore without a preview and uses the current scan', (t) => {
+  const { home, git, clean, branches } = fixture(t)
+  git('branch', 'first')
+  assert.match(clean(home, '--hardcore', '--apply'), /1 completed/)
+  assert.match(clean(home, '--hardcore'), /0 planned/)
+  git('branch', 'second')
+  assert.match(clean(home, '--hardcore', '--apply'), /1 completed/)
+  assert.deepEqual(branches(), ['trunk'])
+})
+
 test('apply requires a matching single-use preview before any branch deletion', (t) => {
   const { home, git, clean, branches } = fixture(t)
   git('branch', 'a')
-  assert.throws(() => clean(home, '--branches', '--apply'), /Missing preview/)
+  assert.throws(() => clean(home, 'apply', '--branches'), /Missing preview/)
   clean(home, '--branches')
   git('branch', 'b')
-  assert.throws(() => clean(home, '--branches', '--apply'), /Plan changed/)
+  assert.throws(() => clean(home, 'apply', '--branches'), /Plan changed/)
   assert.deepEqual(branches(), ['a', 'b', 'trunk'])
   clean(home, '--branches')
-  assert.throws(() => clean(home, '--branches', '--force', '--apply'), /Plan changed/)
+  assert.throws(() => clean(home, 'apply', '--branches', '--force'), /Plan changed/)
   clean(home, '--branches')
-  clean(home, '--branches', '--apply')
-  assert.throws(() => clean(home, '--branches', '--apply'), /Missing preview/)
+  clean(home, 'apply', '--branches')
+  assert.throws(() => clean(home, 'apply', '--branches'), /Missing preview/)
 })
 
 test('same-status edits invalidate the whole preview including earlier worktrees', (t) => {
@@ -533,7 +543,7 @@ test('same-status edits invalidate the whole preview including earlier worktrees
     writeFileSync(file, 'before')
     clean(home, '--hardcore')
     writeFileSync(file, 'after!')
-    assert.throws(() => clean(home, '--hardcore', '--apply'), /Plan changed/)
+    assert.throws(() => clean(home, 'apply', '--hardcore'), /Plan changed/)
     assert.ok(existsSync(tree))
     assert.match(git('status', '--porcelain'), /M file/)
   }
@@ -547,7 +557,7 @@ test('opening a worktree file after preview stops cleanup before deleting other 
   assert.match(clean(home, '--worktrees'), /4 planned/)
   const fd = openSync(join(other, 'file'), 'r')
   try {
-    assert.throws(() => clean(home, '--worktrees', '--apply'), /Plan changed/)
+    assert.throws(() => clean(home, 'apply', '--worktrees'), /Plan changed/)
     assert.ok(existsSync(tree) && existsSync(other))
     assert.deepEqual(branches(), ['linked', 'other', 'trunk'])
   } finally {

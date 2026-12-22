@@ -33,14 +33,17 @@ export function cleanSessions(provider, context) {
   if ((hardcore || soft) && !existsSync(profile.home))
     return report('Profile not found', profile.home)
   profile.home = realpathSync(profile.home)
+  if (context.opt['codex-catalog'])
+    return planCatalogCleanup(profile, new Set(), openFiles(), context)
   const items = profile.inventory(profile.home)
   if (apply && items.length) checkSupport(profile)
-  const open = items.length || hardcore ? openFiles() : new Set()
+  const open = items.length || hardcore || profile.isCodex ? openFiles() : new Set()
   if (hardcore)
     context.section('Previously orphaned files', () => cleanOrphans(profile, open, context))
+  const planned = new Set()
   context.section('Sessions and related files', () => {
     const byId = Map.groupBy(items, (item) => item.id)
-    for (const item of items) {
+    for (const item of deletionOrder(items, planned)) {
       attempt(() => {
         const { id, path, updated } = item
         if (!uuid.test(id) || realpathSync(path) !== path) return
@@ -61,11 +64,27 @@ export function cleanSessions(provider, context) {
           `delete ${provider} session ${id}${suffix} (${bytes} bytes total)`,
           () => removeSession(profile, item, stat, entries),
           [path, ...files.map((file) => file.path)],
-          [updated, stat.dev, stat.ino, stat.mtimeMs, stat.ctimeMs, entries],
+          [updated, stat.dev, stat.ino, stat.mtimeMs, stat.ctimeMs, entries, item.children],
         )
+        planned.add(id)
       })
     }
   })
+  if (profile.isCodex) attempt(() => planCatalogCleanup(profile, planned, open, context))
+}
+
+function* deletionOrder(items, planned) {
+  // A retained subagent must also protect every ancestor.
+  let pending = items
+  while (pending.length) {
+    const blocked = []
+    for (const item of pending) {
+      if (item.children?.some((id) => !planned.has(id))) blocked.push(item)
+      else yield item
+    }
+    if (blocked.length === pending.length) break
+    pending = blocked
+  }
 }
 
 function openProfile(provider) {
@@ -97,6 +116,7 @@ function removeSession(profile, item, stat, entries) {
   const now = statSync(path)
   if (
     matches.length !== 1 ||
+    fresh.children?.length ||
     fresh.path !== path ||
     !isDeepStrictEqual(entries, sessionFiles(profile, item)) ||
     fresh.updated !== updated ||
@@ -136,6 +156,68 @@ function protectedIds({ home, isCodex }) {
   for (const row of read(stateDatabase(home), 'SELECT id FROM threads')) ids.add(row.id)
   for (const id of rolloutIds(home)) ids.add(id)
   return ids
+}
+
+function catalogProtection(profile) {
+  const ids = protectedIds(profile)
+  for (const file of readdirSync(profile.home)) {
+    if (!/^thread_history_\d+\.sqlite$/.test(file)) continue
+    const sql = 'SELECT thread_id FROM thread_turns UNION SELECT thread_id FROM thread_items'
+    for (const row of read(join(profile.home, file), sql)) ids.add(row.thread_id)
+  }
+  return ids
+}
+
+function planCatalogCleanup(profile, planned, open, { action, old, section }) {
+  const path = join(profile.home, 'sqlite', 'codex.db')
+  if (!existsSync(path)) return
+  if (realpathSync(path) !== path) throw Error('Cannot verify Codex desktop catalog path')
+  const table = read(
+    path,
+    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_thread_catalog'",
+  )
+  if (!table.length) return
+  const rows = read(
+    path,
+    `SELECT thread_id AS id, observation_sequence AS seq, source_updated_at AS updated
+    FROM local_thread_catalog WHERE host_id = 'local' AND missing_candidate = 0 ORDER BY thread_id`,
+  )
+  if (!rows.length) return
+  const protectedSessions = catalogProtection(profile)
+  const candidates = rows.filter(
+    ({ id, updated }) =>
+      uuid.test(id) &&
+      old(updated * 1000) &&
+      (planned.has(id) || (!protectedSessions.has(id) && !inUse(open, profile, { id }, null, []))),
+  )
+  if (!candidates.length) return
+  section('Codex desktop catalog', () => {
+    action(
+      `mark ${candidates.length} missing local sessions in the desktop catalog`,
+      () => {
+        if (realpathSync(path) !== path) throw Error('Codex desktop catalog path changed')
+        const db = new DatabaseSync(path)
+        try {
+          const busy = openFiles()
+          db.exec('BEGIN IMMEDIATE')
+          const current = catalogProtection(profile)
+          // Keep the row so the desktop app can rediscover the session if it returns.
+          const mark = db.prepare(`UPDATE local_thread_catalog SET missing_candidate = 1
+          WHERE host_id = 'local' AND thread_id = ? AND observation_sequence = ?
+          AND source_updated_at = ? AND missing_candidate = 0`)
+          for (const { id, seq, updated } of candidates) {
+            if (!current.has(id) && !inUse(busy, profile, { id }, null, []))
+              mark.run(id, seq, updated)
+          }
+          db.exec('COMMIT')
+        } finally {
+          db.close()
+        }
+      },
+      [path],
+      candidates,
+    )
+  })
 }
 
 function cleanOrphans(profile, open, { action, attempt, old, report }) {
@@ -183,16 +265,20 @@ function codex(home) {
   const active = activeCodexSessions(home)
   return read(
     db,
-    `SELECT id, rollout_path AS path, updated_at * 1000 AS updated FROM threads
+    `SELECT id, rollout_path AS path, updated_at * 1000 AS updated,
+      (SELECT json_group_array(child_thread_id ORDER BY child_thread_id)
+       FROM thread_spawn_edges WHERE parent_thread_id = threads.id) AS children
+    FROM threads
     WHERE is_pinned = 0 AND attached_thread_parent_id IS NULL
-    AND NOT EXISTS (SELECT 1 FROM thread_spawn_edges WHERE parent_thread_id = threads.id)
     AND NOT EXISTS (SELECT 1 FROM threads child WHERE child.attached_thread_parent_id = threads.id)`,
-  ).filter(
-    ({ id, path }) =>
-      !active.has(id) &&
-      path.endsWith(`-${id}.jsonl`) &&
-      ['sessions', 'archived_sessions'].some((dir) => path.startsWith(join(home, dir) + sep)),
   )
+    .map((row) => ({ ...row, children: JSON.parse(row.children) }))
+    .filter(
+      ({ id, path }) =>
+        !active.has(id) &&
+        path.endsWith(`-${id}.jsonl`) &&
+        ['sessions', 'archived_sessions'].some((dir) => path.startsWith(join(home, dir) + sep)),
+    )
 }
 
 function activeCodexSessions(home) {

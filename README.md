@@ -28,15 +28,17 @@ Both `--hardcore` and `--soft` scan repositories under the current directory and
 | `--checkout`       | Switch a clean checkout to the default branch                 |
 | `--stashes`        | Drop stash entries                                            |
 | `--codex`          | Delete inactive Codex sessions and related files globally     |
+| `--codex-catalog`  | Mark missing local sessions in the desktop catalog only       |
 | `--claude`         | Delete inactive Claude sessions and related files globally    |
 | `--days N`         | Minimum days (7 by default, 0 for all). Excludes checkout.    |
 | `--force`          | Allow dirty worktrees and unmerged branches                   |
-| `--apply`          | Execute the last matching preview once                        |
+| `--apply`          | Run immediately without verifying a preview                   |
 | `-h, --help`       | Show help without reading configuration                       |
 
 ## Examples
 
-Run either command without `--apply` first to preview the plan. Review it before running the command as shown.
+Run either command as shown to clean up immediately. Omit `--apply` for a preview.
+To require a matching preview, run `agents-cleanup check` followed by `agents-cleanup apply` with the same options and leave `"apply"` disabled in the configuration.
 
 Run all Git cleanup actions across repositories under `~/projects` and clean up inactive sessions globally, with no age limit.
 **Warning:** `--hardcore` can discard uncommitted changes, unmerged branches, and stashes.
@@ -49,6 +51,14 @@ Remove unused worktrees and merged branches across repositories under `~/project
 
 ```sh
 agents-cleanup --repos-dir ~/projects --worktrees --branches --apply
+```
+
+### Repair the ChatGPT desktop session list
+
+Codex cleanup also marks missing local sessions in the desktop catalog. To repair only the list, run the following command. It ignores configuration and leaves transcripts, remote conversations and Git repositories untouched.
+
+```sh
+agents-cleanup --codex-catalog --days 0 --apply
 ```
 
 ## Optional configuration
