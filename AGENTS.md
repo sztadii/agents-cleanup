@@ -35,7 +35,7 @@ description that starts with a lowercase letter.
 ## GitHub releases
 
 CI publishes GitHub releases
-from `main` when both test jobs pass. The highest change since the last
+from `main` when the Ubuntu check job passes. The highest change since the last
 tag wins. Use `[breaking]` for major, `[feature]` for minor, and `[fix]`
 or `[performance]` for patch. Other prefixes skip release.
 Git tags track the release version. Keep the private package unversioned.
