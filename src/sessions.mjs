@@ -33,8 +33,6 @@ export function cleanSessions(provider, context) {
   if ((hardcore || soft) && !existsSync(profile.home))
     return report('Profile not found', profile.home)
   profile.home = realpathSync(profile.home)
-  if (context.opt['codex-catalog'])
-    return planCatalogCleanup(profile, new Set(), openFiles(), context)
   const items = profile.inventory(profile.home)
   if (apply && items.length) checkSupport(profile)
   const open = items.length || hardcore || profile.isCodex ? openFiles() : new Set()

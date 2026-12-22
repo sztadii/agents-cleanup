@@ -451,10 +451,9 @@ test('a changed Claude transcript blocks the entire preview', (t) => {
   assert.ok(paths.every(existsSync))
 })
 
-test('catalog repair ignores config and protects live, remote, recent and recoverable sessions', (t) => {
+test('Codex cleanup repairs the catalog even when no sessions qualify for deletion', (t) => {
   const { home, run } = fixture(t)
   const files = createCodexProfile(home)
-  writeFileSync(join(home, 'agents-cleanup.json'), '{"hardcore":true,"apply":true}')
   const db = new DatabaseSync(join(home, 'sqlite', 'codex.db'))
   t.after(() => db.close())
   db.exec(`CREATE TABLE local_thread_catalog(host_id TEXT, thread_id TEXT,
@@ -480,13 +479,13 @@ test('catalog repair ignores config and protects live, remote, recent and recove
       )
       .all()
       .map((row) => row.thread_id)
-  assert.throws(() => run('--codex-catalog', '--hardcore'), /only supports/)
-  assert.match(run('--codex-catalog'), /mark 1 missing/)
+  for (const mode of ['--codex', '--soft', '--hardcore'])
+    assert.match(run(mode, '--days', '7'), /mark 1 missing/)
   assert.deepEqual(marked(), [])
-  run('--codex-catalog', '--apply')
+  run('--codex', '--apply')
   assert.deepEqual(marked(), [orphan])
   assert.ok(files.every(existsSync))
-  assert.match(run('--codex-catalog'), /0 planned/)
+  assert.match(run('--codex'), /0 planned/)
   run('--codex', '--days', '0', '--apply')
   assert.deepEqual(marked(), [ids[0], orphan, recent])
 })

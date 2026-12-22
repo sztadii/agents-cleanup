@@ -35,7 +35,6 @@ function parseOptions(args) {
   const { values: cli } = parseArgs({
     args: command ? args.slice(1) : args,
     options: {
-      'codex-catalog': { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
       ...Object.fromEntries(flags.map((name) => [name, { type: 'boolean' }])),
       repo: { type: 'string', multiple: true },
@@ -45,20 +44,13 @@ function parseOptions(args) {
   })
   if (cli.help) usage()
   if (command === 'check' && cli.apply) usage('Cannot combine check with --apply.')
-  const catalogOnly = cli['codex-catalog']
-  if (
-    catalogOnly &&
-    Object.keys(cli).some((key) => !['codex-catalog', 'apply', 'days'].includes(key))
-  )
-    usage('--codex-catalog only supports --days and --apply.')
-  const config = catalogOnly ? undefined : readConfig(flags)
+  const config = readConfig(flags)
   if (!config && !args.length) usage()
   if (config && (cli.repo || cli['repos-dir'])) {
     delete config.repo
     delete config['repos-dir']
   }
   const opt = { ...config, ...cli }
-  if (catalogOnly) opt.codex = true
   if (command) opt.apply = command === 'apply'
   if (cli.apply || (config?.apply && opt.apply)) opt.directApply = true
   if (opt.repo && opt['repos-dir']) usage('Choose one repository selector.')
@@ -207,7 +199,6 @@ ${row('--branches', 'Delete local branches merged into the default branch')}
 ${row('--checkout', 'Switch a clean checkout to the default branch')}
 ${row('--stashes', 'Drop stash entries')}
 ${row('--codex', 'Delete inactive Codex sessions and related files globally')}
-${row('--codex-catalog', 'Mark missing local sessions in the desktop catalog only (ignores config)')}
 ${row('--claude', 'Delete inactive Claude sessions and related files globally')}
 
 ${title('Repositories')}
