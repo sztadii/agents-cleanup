@@ -7,51 +7,44 @@ A single preview lets you review everything selected for removal before anything
 
 ## Install globally
 
-Requires Node.js 24.2+, Git, and `lsof`.
+Requires Node.js 24.2+, Git, `lsof` for worktrees, and `pgrep` for sessions.
 
 ```sh
 npm install --global github:sztadii/agents-cleanup
 ```
 
-## Flags
+## Cleanup modes
 
-Both `--hardcore` and `--soft` scan repositories under the current directory and clean up sessions globally. Use `--repo` for Git only.
+Choose one mode. Both scan repositories directly under the current directory and clean up Codex and Claude Code sessions globally. Use `--repo` for Git only.
 
-| Flag               | What it does                                                  |
-| ------------------ | ------------------------------------------------------------- |
-| `--hardcore`       | All actions with --force --days 0 and orphan cleanup          |
-| `--soft`           | Clean unused worktrees, merged branches and inactive sessions |
-| `--repo PATH`      | Select a repo, including hidden ones (repeatable)             |
-| `--repos-dir PATH` | Scan repos directly under PATH (repeatable)                   |
-| `--worktrees`      | Remove clean, unused worktrees and their merged branches      |
-| `--branches`       | Delete local branches merged into the default branch          |
-| `--checkout`       | Switch a clean checkout to the default branch                 |
-| `--stashes`        | Drop stash entries                                            |
-| `--codex`          | Delete inactive Codex sessions and related files globally     |
-| `--claude`         | Delete inactive Claude sessions and related files globally    |
-| `--days N`         | Minimum days (7 by default, 0 for all). Excludes checkout.    |
-| `--force`          | Allow dirty worktrees and unmerged branches                   |
-| `--apply`          | Run immediately without verifying a preview                   |
-| `-h, --help`       | Show help without reading configuration                       |
+- `--soft` removes clean, unused worktrees, merged branches and sessions with their related files. The default minimum age is 7 days.
+- `--hard` also switches clean checkouts to the default branch, drops stashes and removes orphaned session files. It has no age limit by default. **It can discard uncommitted edits on the default branch, dirty worktrees and unmerged branches.**
 
-Codex cleanup automatically marks missing local sessions in the ChatGPT desktop catalog when it exists. The same age limit applies to catalog entries and sessions.
+## Options
+
+| Flag               | What it does                                                                   |
+| ------------------ | ------------------------------------------------------------------------------ |
+| `--repo PATH`      | Select a repository, including hidden ones (repeatable). Skip session cleanup. |
+| `--repos-dir PATH` | Scan repositories directly under PATH (repeatable). Include global sessions.   |
+| `--days N`         | Override the minimum age. Use 0 for all ages. Excludes checkout.               |
+| `--apply`          | Run immediately without verifying a preview.                                   |
+| `-h, --help`       | Show help without reading configuration.                                       |
+
+Close Codex and Claude Code before running cleanup unless you use `--repo` for Git only.
 
 ## Examples
 
-Run either command as shown to clean up immediately. Omit `--apply` for a preview.
-To require a matching preview, run `agents-cleanup check` followed by `agents-cleanup apply` with the same options and leave `"apply"` disabled in the configuration.
-
-Run all Git cleanup actions across repositories under `~/projects` and clean up inactive sessions globally, with no age limit.
-**Warning:** `--hardcore` can discard uncommitted changes, unmerged branches, and stashes.
+Preview soft cleanup for repositories under `~/projects` and global sessions, then apply the same plan.
 
 ```sh
-agents-cleanup --hardcore --repos-dir ~/projects --apply
+agents-cleanup check --soft --repos-dir ~/projects
+agents-cleanup apply --soft --repos-dir ~/projects
 ```
 
-Remove unused worktrees and merged branches across repositories under `~/projects`.
+Preview hard cleanup for a single repository, keeping items less than 14 days old. The age limit does not protect uncommitted edits on the default branch.
 
 ```sh
-agents-cleanup --repos-dir ~/projects --worktrees --branches --apply
+agents-cleanup --hard --repo ~/projects/example --days 14
 ```
 
 ## Optional configuration
@@ -61,17 +54,16 @@ Save your defaults in `agents-cleanup.json` in the directory where you run the c
 ```json
 {
   "repos-dir": ["~/projects", "~/company"],
-  "worktrees": true,
-  "branches": true,
+  "soft": true,
   "days": 14,
   "apply": false
 }
 ```
 
-With this file, you can run cleanup without repeating the flags or paths.
+Set either `"soft": true` or `"hard": true`. A command-line mode overrides the configured mode.
 
 ```sh
-agents-cleanup        # Preview the configured actions
+agents-cleanup        # Preview the configured mode
 agents-cleanup apply  # Apply the plan after reviewing it
 ```
 

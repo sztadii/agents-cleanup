@@ -35,8 +35,7 @@ function repositoryPaths(context) {
       )
       repositories.forEach(visit)
     }
-  } else if (opt.repo) opt.repo.forEach(visit)
-  else roots.add(repositoryRoot(process.cwd()))
+  } else opt.repo.forEach(visit)
   return [...roots]
 }
 
@@ -87,11 +86,10 @@ async function checkOrigin(root) {
 function cleanRepository(root, origin, context) {
   const { opt } = context
   const repo = inspectRepository(root, origin)
-  if (opt.worktrees) context.section('Worktrees', () => planWorktrees(repo, context))
-  if (opt.checkout) context.section('Checkout', () => planCheckout(repo, context))
-  if (opt.branches || repo.worktreeBranches.size)
-    context.section('Local branches', () => planBranches(repo, context))
-  if (opt.stashes) context.section('Stashes', () => planStashes(repo.git, context))
+  context.section('Worktrees', () => planWorktrees(repo, context))
+  if (opt.hard) context.section('Checkout', () => planCheckout(repo, context))
+  context.section('Local branches', () => planBranches(repo, context))
+  if (opt.hard) context.section('Stashes', () => planStashes(repo.git, context))
 }
 
 function inspectRepository(root, { base, tip }) {
@@ -116,7 +114,6 @@ function inspectRepository(root, { base, tip }) {
   ).split('\n')
 
   return {
-    worktreeBranches: new Set(),
     tip,
     primary,
     root,
@@ -136,7 +133,7 @@ function planWorktrees(repo, context) {
 }
 
 function planWorktree(repo, tree, { opt, action, report, old }) {
-  const { active, git, occupied, worktreeBranches } = repo
+  const { active, git, occupied } = repo
   if (tree === active) return report('Kept current worktree', tree.worktree)
   if (tree.locked) return report('Kept locked worktree', tree.worktree)
   if (tree.prunable || !tree.HEAD) return report('Skipped unavailable worktree', tree.worktree)
@@ -145,19 +142,18 @@ function planWorktree(repo, tree, { opt, action, report, old }) {
   if (busy(tree.worktree)) return report('Kept busy worktree', tree.worktree)
   const dirty = !clean(worktreeGit, true)
   const detached = !tree.branch && !git('for-each-ref', '--contains', tree.HEAD, 'refs/heads')
-  if (!opt.force && (dirty || detached))
+  if (!opt.hard && (dirty || detached))
     return report('Kept dirty or detached worktree', tree.worktree)
   const snapshot = checkoutSnapshot(worktreeGit, tree.worktree, true)
   const branch = tree.branch?.slice(11) ?? 'detached HEAD'
   const warning = dirty ? ' · discards local or ignored files' : ''
   action(
     `remove worktree ${tree.worktree} (${branch} @ ${tree.HEAD.slice(0, 10)})${warning}`,
-    () => removeWorktree(git, tree, worktreeGit, snapshot, opt.force),
+    () => removeWorktree(git, tree, worktreeGit, snapshot, opt.hard),
     [],
     [tree.HEAD, snapshot],
   )
   occupied.delete(tree.branch)
-  if (tree.branch) worktreeBranches.add(tree.branch)
 }
 
 function removeWorktree(git, tree, worktreeGit, snapshot, force) {
@@ -174,12 +170,12 @@ function removeWorktree(git, tree, worktreeGit, snapshot, force) {
     throw Error(`Still present ${tree.worktree}`)
 }
 
-function planCheckout(repo, { opt, report, action }) {
+function planCheckout(repo, { report, action }) {
   const { root, primary, baseRef, occupied, git, base, branches, tip } = repo
   if (!primary.branch) return report('Kept detached HEAD', primary.HEAD.slice(0, 10))
   if (primary.branch !== baseRef && occupied.has(baseRef))
     return report(`Kept ${primary.branch.slice(11)} · ${base} is checked out elsewhere`)
-  const discard = opt.hardcore && primary.branch === baseRef
+  const discard = primary.branch === baseRef
   const changes = discard ? checkoutStatus(git) : ''
   if (primary.branch === baseRef && !changes) return report('Already on', base)
   if (changes && busy(root)) return report('Kept busy checkout', root)
@@ -250,23 +246,22 @@ function planBranches(repo, context) {
 }
 
 function planBranch(repo, line, { opt, old, report, action }) {
-  const { baseRef, occupied, active, git, merged, worktreeBranches } = repo
+  const { baseRef, occupied, active, git, merged } = repo
   const [ref, sha, date] = line.split(' ')
   if (
     !ref ||
-    (!opt.branches && !worktreeBranches.has(ref)) ||
     ref === baseRef ||
     occupied.has(ref) ||
     ref === active?.branch ||
     !oldRef(old, git, ref, date)
   )
     return
-  if (!opt.force && !merged.has(ref)) return report('Kept unmerged', ref)
+  if (!opt.hard && !merged.has(ref)) return report('Kept unmerged', ref)
   const name = ref.slice(11)
   const status = merged.has(ref) ? 'merged into' : 'UNMERGED against'
   action(
     `delete branch ${name} (${sha.slice(0, 10)} · ${status} origin/${baseRef.slice(11)})`,
-    () => deleteBranch(git, ref, sha, opt.force),
+    () => deleteBranch(git, ref, sha, opt.hard),
     [],
     sha,
   )

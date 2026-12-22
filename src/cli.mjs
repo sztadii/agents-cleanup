@@ -4,23 +4,23 @@ import { isAbsolute, join } from 'node:path'
 import { parseArgs, styleText } from 'node:util'
 import { cleanRepositories } from './git.mjs'
 import { preview } from './preview.mjs'
-import { cleanSessions } from './sessions.mjs'
+import { cleanSessions, requireIdle } from './sessions.mjs'
 
 export async function main(args = process.argv.slice(2)) {
   const opt = parseOptions(args)
+  if (!opt.repo) requireIdle()
   const output = createOutput(opt)
   const cutoff = Date.now() - Number(opt.days) * 86400000
   const old = (time) => !Number(opt.days) || (time > 0 && time <= cutoff)
   const context = { opt, old, ...output }
 
   output.heading(opt.apply ? 'Applying selected actions' : 'Preview only · Add --apply to execute')
-  if (opt.gitRequested && (opt.codex || opt.claude))
+  if (!opt.repo)
     output.report(
       'Session cleanup is global, including sessions outside the selected repositories.',
     )
-  if (opt.gitRequested) await cleanRepositories(context)
-  for (const provider of ['codex', 'claude']) {
-    if (!opt[provider]) continue
+  await cleanRepositories(context)
+  for (const provider of opt.repo ? [] : ['codex', 'claude']) {
     output.group(provider === 'codex' ? 'Codex' : 'Claude Code', () =>
       cleanSessions(provider, context),
     )
@@ -30,8 +30,7 @@ export async function main(args = process.argv.slice(2)) {
 
 function parseOptions(args) {
   const command = ['check', 'apply'].includes(args[0]) ? args[0] : undefined
-  const gitActions = ['worktrees', 'branches', 'checkout', 'stashes']
-  const flags = [...gitActions, 'codex', 'claude', 'apply', 'force', 'soft', 'hardcore']
+  const flags = ['apply', 'soft', 'hard']
   const { values: cli } = parseArgs({
     args: command ? args.slice(1) : args,
     options: {
@@ -50,34 +49,21 @@ function parseOptions(args) {
     delete config.repo
     delete config['repos-dir']
   }
+  if (config && (cli.soft || cli.hard)) {
+    delete config.soft
+    delete config.hard
+  }
   const opt = { ...config, ...cli }
   if (command) opt.apply = command === 'apply'
   if (cli.apply || (config?.apply && opt.apply)) opt.directApply = true
   if (opt.repo && opt['repos-dir']) usage('Choose one repository selector.')
   if (opt['repos-dir']?.some((dir) => !dir)) usage('Expected a repository directory.')
-  if (opt.soft && (opt.hardcore || opt.force))
-    usage('--soft cannot be combined with --hardcore or --force.')
-  if (opt.soft || opt.hardcore) {
-    opt.worktrees = true
-    opt.branches = true
-    if (!opt.repo) {
-      opt['repos-dir'] ??= ['.']
-      opt.codex = true
-      opt.claude = true
-    }
-  }
-  if (opt.hardcore) {
-    opt.checkout = true
-    opt.force = true
-    opt.stashes = true
-  }
-  opt.days ??= opt.hardcore ? '0' : '7'
-  const gitRequested = gitActions.some((key) => opt[key])
-  if (!gitRequested && !opt.codex && !opt.claude) usage('Select an action.')
+  if (opt.soft && opt.hard) usage('--soft cannot be combined with --hard.')
+  if (!opt.soft && !opt.hard) usage('Choose --soft or --hard.')
+  if (!opt.repo) opt['repos-dir'] ??= ['.']
+  opt.days ??= opt.hard ? '0' : '7'
   if (!/^\d+$/.test(opt.days) || Number(opt.days) > 100000) usage('Invalid --days.')
-  if (opt.repo && (opt.codex || opt.claude))
-    usage('Sessions are global. Run them separately from repository selectors.')
-  return { ...opt, gitRequested }
+  return opt
 }
 
 function readConfig(flags) {
@@ -176,6 +162,7 @@ function createOutput(opt) {
   }
   function summary() {
     if (errors && apply) throw Error('Scan failed. Nothing was applied.')
+    if (apply && !opt.repo) requireIdle()
     if (!errors) plan?.verify()
     heading([count, apply ? 'completed' : 'planned', '·', errors, 'errors'].join(' '))
     for (const run of queue) run()
@@ -188,18 +175,16 @@ function usage(error) {
   const title = (text) => styleText('bold', text)
   const row = (flag, text, color = 'cyan') => `  ${styleText(color, flag.padEnd(20))}${text}`
   console.log(`
-${title('agents-cleanup')} ${styleText('dim', '[check|apply] [actions] [options]')}
-${styleText('green', 'Preview by default')} · Use --apply to run immediately or the apply command to verify the last preview.
+${title('agents-cleanup')} ${styleText('dim', '[check|apply] (--soft | --hard) [options]')}
+${styleText('green', 'Preview by default')} · Add --apply to run immediately or use apply to verify the last preview.
 Setting "apply": true in ./agents-cleanup.json skips preview verification. Use check to preview only.
-Use absolute paths or ~ for your home directory in repo and repos-dir in the configuration file.
 
-${title('Actions')}
-${row('--worktrees', 'Remove clean, unused worktrees and their merged branches')}
-${row('--branches', 'Delete local branches merged into the default branch')}
-${row('--checkout', 'Switch a clean checkout to the default branch')}
-${row('--stashes', 'Drop stash entries')}
-${row('--codex', 'Delete inactive Codex sessions and related files globally')}
-${row('--claude', 'Delete inactive Claude sessions and related files globally')}
+${title('Modes')}
+${row('--soft', 'Clean unused worktrees, merged branches and sessions (default age 7 days)')}
+${row('--hard', 'Also switch to the default branch, drop stashes and clean orphaned files (all ages)', 'yellow')}
+                      ${styleText('yellow', '--hard can discard default-branch edits, dirty worktrees and unmerged commits.')}
+
+Both modes scan the current folder and clean sessions globally. Use --repo for Git only.
 
 ${title('Repositories')}
 ${row('--repo PATH', 'Select a repo, including hidden ones (repeatable)')}
@@ -207,16 +192,10 @@ ${row('--repos-dir PATH', 'Scan repos directly under PATH (repeatable)')}
 
 ${title('Options')}
 ${row('-h, --help', 'Show help without reading configuration')}
-${row('--days N', 'Minimum days (7 by default, 0 for all). Excludes checkout.')}
-${row('--force', 'Allow dirty worktrees and unmerged branches', 'yellow')}
+${row('--days N', 'Minimum age in days (soft 7, hard 0). Excludes checkout.')}
 ${row('--apply', 'Run immediately without verifying a preview', 'yellow')}
 
-${row('--soft', 'Clean unused worktrees, merged branches and inactive sessions')}
-${row('--hardcore', 'All actions with --force --days 0 and orphan cleanup', ['bold', 'yellow'])}
-                      Both modes scan the current folder by default. Use --repo for Git only.
-                      ${styleText('yellow', '--hardcore can discard default-branch edits and unmerged commits.')}
-
-${title('Example')}  ${styleText('cyan', './cleanup.mjs --repo ../repo-abc --worktrees --days 14')}
+${title('Example')}  ${styleText('cyan', './cleanup.mjs --soft --repo ../repo-abc --days 14')}
 `)
   process.exit(error ? 2 : 0)
 }
