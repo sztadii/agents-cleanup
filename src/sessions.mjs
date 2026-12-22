@@ -23,8 +23,6 @@ import {
 
 export function cleanSessions(provider, context) {
   const {
-    old,
-    action,
     attempt,
     report,
     opt: { apply, hardcore, soft },
@@ -43,32 +41,41 @@ export function cleanSessions(provider, context) {
     const byId = Map.groupBy(items, (item) => item.id)
     for (const item of deletionOrder(items, planned)) {
       attempt(() => {
-        const { id, path, updated } = item
-        if (!uuid.test(id) || realpathSync(path) !== path) return
-        if (byId.get(id).length !== 1) throw Error(`Ambiguous session ${id}`)
-        const stat = statSync(path)
-        if (!stat.isFile() || !old(Math.max(updated, stat.mtimeMs))) return
-
-        const entries = sessionFiles(profile, item)
-        if (inUse(open, profile, item, stat, entries)) return report('Kept active session', id)
-        const files = entries.filter((entry) => !entry.directory)
-        if (files.some((file) => !old(file.mtimeMs)))
-          return report('Kept recently updated session', id)
-        const bytes = files.reduce((total, file) => total + file.size, stat.size)
-        const suffix = files.length
-          ? ` + ${files.length} related file${files.length === 1 ? '' : 's'}`
-          : ''
-        action(
-          `delete ${provider} session ${id}${suffix} (${bytes} bytes total)`,
-          () => removeSession(profile, item, stat, entries),
-          [path, ...files.map((file) => file.path)],
-          [updated, stat.dev, stat.ino, stat.mtimeMs, stat.ctimeMs, entries, item.children],
-        )
-        planned.add(id)
+        if (planSession(profile, item, byId, open, context)) planned.add(item.id)
       })
     }
   })
   if (profile.isCodex) attempt(() => planCatalogCleanup(profile, planned, open, context))
+}
+
+function planSession(profile, item, byId, open, { old, report, action }) {
+  const { id, path, updated } = item
+  if (!uuid.test(id) || realpathSync(path) !== path) return false
+  if (byId.get(id).length !== 1) throw Error(`Ambiguous session ${id}`)
+  const stat = statSync(path)
+  if (!stat.isFile() || !old(Math.max(updated, stat.mtimeMs))) return false
+
+  const entries = sessionFiles(profile, item)
+  if (inUse(open, profile, item, stat, entries)) {
+    report('Kept active session', id)
+    return false
+  }
+  const files = entries.filter((entry) => !entry.directory)
+  if (files.some((file) => !old(file.mtimeMs))) {
+    report('Kept recently updated session', id)
+    return false
+  }
+  const bytes = files.reduce((total, file) => total + file.size, stat.size)
+  const suffix = files.length
+    ? ` + ${files.length} related file${files.length === 1 ? '' : 's'}`
+    : ''
+  action(
+    `delete ${profile.provider} session ${id}${suffix} (${bytes} bytes total)`,
+    () => removeSession(profile, item, stat, entries),
+    [path, ...files.map((file) => file.path)],
+    [updated, stat.dev, stat.ino, stat.mtimeMs, stat.ctimeMs, entries, item.children],
+  )
+  return true
 }
 
 function* deletionOrder(items, planned) {
@@ -105,7 +112,15 @@ function checkSupport({ isCodex }) {
 }
 
 function removeSession(profile, item, stat, entries) {
-  const { inventory, home, isCodex } = profile
+  verifySession(profile, item, stat, entries)
+  if (profile.isCodex) deleteCodexSession(profile, item.id)
+  else unlinkSync(item.path)
+  if (existsSync(item.path)) throw Error(`Transcript remains ${item.path}`)
+  if (entries.length) removeRelatedFiles(profile, item, stat, entries)
+}
+
+function verifySession(profile, item, stat, entries) {
+  const { inventory, home } = profile
   const { id, path, updated } = item
   const open = openFiles()
   const matches = inventory(home).filter((row) => row.id === id)
@@ -124,23 +139,26 @@ function removeSession(profile, item, stat, entries) {
     realpathSync(path) !== path
   )
     throw Error(`Session changed ${id}`)
-  if (isCodex) {
-    execFileSync('codex', ['delete', '--force', id], {
-      env: { ...process.env, CODEX_HOME: home },
-      stdio: 'pipe',
-    })
-    if (inventory(home).some((row) => row.id === id)) throw Error(`Session remains ${id}`)
-  } else unlinkSync(path)
-  if (existsSync(path)) throw Error(`Transcript remains ${path}`)
-  if (entries.length) {
-    try {
-      const busy = inUse(openFiles(), profile, item, stat, entries)
-      const active = isCodex ? activeCodexSessions(home) : activeClaudeSessions(home)
-      if (busy || active.has(id)) throw Error('Session files became active')
-      removeSessionFiles(entries)
-    } catch (error) {
-      throw Error(`Session ${id} deleted, related file cleanup incomplete: ${error.message}`)
-    }
+}
+
+function deleteCodexSession({ home, inventory }, id) {
+  execFileSync('codex', ['delete', '--force', id], {
+    env: { ...process.env, CODEX_HOME: home },
+    stdio: 'pipe',
+  })
+  if (inventory(home).some((row) => row.id === id)) throw Error(`Session remains ${id}`)
+}
+
+function removeRelatedFiles(profile, item, stat, entries) {
+  const { home, isCodex } = profile
+  const { id } = item
+  try {
+    const busy = inUse(openFiles(), profile, item, stat, entries)
+    const active = isCodex ? activeCodexSessions(home) : activeClaudeSessions(home)
+    if (busy || active.has(id)) throw Error('Session files became active')
+    removeSessionFiles(entries)
+  } catch (error) {
+    throw Error(`Session ${id} deleted, related file cleanup incomplete: ${error.message}`)
   }
 }
 
@@ -168,18 +186,7 @@ function catalogProtection(profile) {
 
 function planCatalogCleanup(profile, planned, open, { action, old, section }) {
   const path = join(profile.home, 'sqlite', 'codex.db')
-  if (!existsSync(path)) return
-  if (realpathSync(path) !== path) throw Error('Cannot verify Codex desktop catalog path')
-  const table = read(
-    path,
-    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_thread_catalog'",
-  )
-  if (!table.length) return
-  const rows = read(
-    path,
-    `SELECT thread_id AS id, observation_sequence AS seq, source_updated_at AS updated
-    FROM local_thread_catalog WHERE host_id = 'local' AND missing_candidate = 0 ORDER BY thread_id`,
-  )
+  const rows = readCatalogEntries(path)
   if (!rows.length) return
   const protectedSessions = catalogProtection(profile)
   const candidates = rows.filter(
@@ -192,30 +199,46 @@ function planCatalogCleanup(profile, planned, open, { action, old, section }) {
   section('Codex desktop catalog', () => {
     action(
       `mark ${candidates.length} missing local sessions in the desktop catalog`,
-      () => {
-        if (realpathSync(path) !== path) throw Error('Codex desktop catalog path changed')
-        const db = new DatabaseSync(path)
-        try {
-          const busy = openFiles()
-          db.exec('BEGIN IMMEDIATE')
-          const current = catalogProtection(profile)
-          // Keep the row so the desktop app can rediscover the session if it returns.
-          const mark = db.prepare(`UPDATE local_thread_catalog SET missing_candidate = 1
-          WHERE host_id = 'local' AND thread_id = ? AND observation_sequence = ?
-          AND source_updated_at = ? AND missing_candidate = 0`)
-          for (const { id, seq, updated } of candidates) {
-            if (!current.has(id) && !inUse(busy, profile, { id }, null, []))
-              mark.run(id, seq, updated)
-          }
-          db.exec('COMMIT')
-        } finally {
-          db.close()
-        }
-      },
+      () => markMissingCatalogEntries(profile, path, candidates),
       [path],
       candidates,
     )
   })
+}
+
+function readCatalogEntries(path) {
+  if (!existsSync(path)) return []
+  if (realpathSync(path) !== path) throw Error('Cannot verify Codex desktop catalog path')
+  const table = read(
+    path,
+    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_thread_catalog'",
+  )
+  if (!table.length) return []
+  return read(
+    path,
+    `SELECT thread_id AS id, observation_sequence AS seq, source_updated_at AS updated
+    FROM local_thread_catalog WHERE host_id = 'local' AND missing_candidate = 0 ORDER BY thread_id`,
+  )
+}
+
+function markMissingCatalogEntries(profile, path, candidates) {
+  if (realpathSync(path) !== path) throw Error('Codex desktop catalog path changed')
+  const db = new DatabaseSync(path)
+  try {
+    const busy = openFiles()
+    db.exec('BEGIN IMMEDIATE')
+    const current = catalogProtection(profile)
+    // Keep the row so the desktop app can rediscover the session if it returns.
+    const mark = db.prepare(`UPDATE local_thread_catalog SET missing_candidate = 1
+    WHERE host_id = 'local' AND thread_id = ? AND observation_sequence = ?
+    AND source_updated_at = ? AND missing_candidate = 0`)
+    for (const { id, seq, updated } of candidates) {
+      if (!current.has(id) && !inUse(busy, profile, { id }, null, [])) mark.run(id, seq, updated)
+    }
+    db.exec('COMMIT')
+  } finally {
+    db.close()
+  }
 }
 
 function cleanOrphans(profile, open, { action, attempt, old, report }) {
@@ -229,15 +252,7 @@ function cleanOrphans(profile, open, { action, attempt, old, report }) {
     const count = `${files.length} file${files.length === 1 ? '' : 's'}`
     action(
       `delete orphaned ${profile.provider} ${label} (${count})`,
-      () => {
-        const busy = inUse(openFiles(), profile, item, null, entries)
-        const current = protectedIds(profile)
-        if (busy || (id ? current.has(id) : current.size))
-          throw Error(`Session became active: ${label}`)
-        if (id && !isDeepStrictEqual(entries, sessionFiles(profile, item)))
-          throw Error(`Session files changed: ${id}`)
-        removeSessionFiles(entries)
-      },
+      () => removeOrphanFiles(profile, item, entries),
       files.map((file) => file.path),
       entries,
     )
@@ -250,6 +265,17 @@ function cleanOrphans(profile, open, { action, attempt, old, report }) {
       {},
       claudeSnapshots(profile.home).filter((entry) => old(entry.mtimeMs)),
     )
+}
+
+function removeOrphanFiles(profile, item, entries) {
+  const { id } = item
+  const busy = inUse(openFiles(), profile, item, null, entries)
+  const current = protectedIds(profile)
+  if (busy || (id ? current.has(id) : current.size))
+    throw Error(`Session became active: ${id ?? 'shell snapshots'}`)
+  if (id && !isDeepStrictEqual(entries, sessionFiles(profile, item)))
+    throw Error(`Session files changed: ${id}`)
+  removeSessionFiles(entries)
 }
 
 function stateDatabase(home) {

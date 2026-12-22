@@ -8,6 +8,19 @@ const execAsync = promisify(execFile)
 const concurrency = 4
 
 export async function cleanRepositories(context) {
+  const paths = repositoryPaths(context)
+  for (let i = 0; i < paths.length; i += concurrency) {
+    const batch = paths.slice(i, i + concurrency)
+    const results = await Promise.allSettled(batch.map(checkOrigin))
+    for (const [index, result] of results.entries())
+      context.group(batch[index], () => {
+        if (result.status === 'rejected') throw result.reason
+        cleanRepository(batch[index], result.value, context)
+      })
+  }
+}
+
+function repositoryPaths(context) {
   const { opt, attempt } = context
   const roots = new Set()
   const visit = (path) => attempt(() => roots.add(repositoryRoot(path)))
@@ -24,17 +37,7 @@ export async function cleanRepositories(context) {
     }
   } else if (opt.repo) opt.repo.forEach(visit)
   else roots.add(repositoryRoot(process.cwd()))
-
-  const paths = [...roots]
-  for (let i = 0; i < paths.length; i += concurrency) {
-    const batch = paths.slice(i, i + concurrency)
-    const results = await Promise.allSettled(batch.map(checkOrigin))
-    for (const [index, result] of results.entries())
-      context.group(batch[index], () => {
-        if (result.status === 'rejected') throw result.reason
-        cleanRepository(batch[index], result.value, context)
-      })
-  }
+  return [...roots]
 }
 
 function repositoryRoot(path) {
@@ -81,8 +84,17 @@ async function checkOrigin(root) {
   return { base, tip }
 }
 
-function cleanRepository(root, { base, tip }, context) {
+function cleanRepository(root, origin, context) {
   const { opt } = context
+  const repo = inspectRepository(root, origin)
+  if (opt.worktrees) context.section('Worktrees', () => planWorktrees(repo, context))
+  if (opt.checkout) context.section('Checkout', () => planCheckout(repo, context))
+  if (opt.branches || repo.worktreeBranches.size)
+    context.section('Local branches', () => planBranches(repo, context))
+  if (opt.stashes) context.section('Stashes', () => planStashes(repo.git, context))
+}
+
+function inspectRepository(root, { base, tip }) {
   const current = process.cwd()
   const git = gitAt(root)
   const list = trees(git)
@@ -103,9 +115,8 @@ function cleanRepository(root, { base, tip }, context) {
     'refs/heads',
   ).split('\n')
 
-  const worktreeBranches = new Set()
-  const repo = {
-    worktreeBranches,
+  return {
+    worktreeBranches: new Set(),
     tip,
     primary,
     root,
@@ -118,59 +129,53 @@ function cleanRepository(root, { base, tip }, context) {
     merged,
     branches,
   }
-  if (opt.worktrees) context.section('Worktrees', () => removeWorktrees(repo, context))
-  if (opt.checkout) context.section('Checkout', () => switchBranch(repo, context))
-  if (opt.branches || worktreeBranches.size)
-    context.section('Local branches', () => removeBranches(repo, context))
-  if (opt.stashes) context.section('Stashes', () => dropStashes(git, context))
 }
 
-function removeWorktrees(
-  { list, active, git, occupied, worktreeBranches },
-  { opt, attempt, action, report, old },
-) {
-  for (const t of list.slice(1))
-    attempt(() => {
-      if (t === active) return report('Kept current worktree', t.worktree)
-      if (t.locked) return report('Kept locked worktree', t.worktree)
-      if (t.prunable || !t.HEAD) return report('Skipped unavailable worktree', t.worktree)
-      const g = gitAt(t.worktree)
-      if (!oldRef(old, g, 'HEAD', g('log', '-1', '--format=%ct'))) return
-      if (busy(t.worktree)) return report('Kept busy worktree', t.worktree)
-      const dirty = !clean(g, true)
-      const detached = !t.branch && !git('for-each-ref', '--contains', t.HEAD, 'refs/heads')
-      if (!opt.force && (dirty || detached))
-        return report('Kept dirty or detached worktree', t.worktree)
-      const snapshot = checkoutSnapshot(g, t.worktree, true)
-      const branch = t.branch?.slice(11) ?? 'detached HEAD'
-      const warning = dirty ? ' · discards local or ignored files' : ''
-      action(
-        `remove worktree ${t.worktree} (${branch} @ ${t.HEAD.slice(0, 10)})${warning}`,
-        () => {
-          if (
-            busy(t.worktree) ||
-            g('rev-parse', 'HEAD') !== t.HEAD ||
-            g('rev-parse', '--symbolic-full-name', 'HEAD') !== (t.branch ?? 'HEAD') ||
-            realpathSync(t.worktree) !== t.worktree ||
-            checkoutSnapshot(g, t.worktree, true) !== snapshot
-          )
-            throw Error(`Changed ${t.worktree}`)
-          git('worktree', 'remove', ...(opt.force ? ['--force'] : []), '--', t.worktree)
-          if (existsSync(t.worktree) || trees(git).some((item) => item.worktree === t.worktree))
-            throw Error(`Still present ${t.worktree}`)
-        },
-        [],
-        [t.HEAD, snapshot],
-      )
-      occupied.delete(t.branch)
-      if (t.branch) worktreeBranches.add(t.branch)
-    })
+function planWorktrees(repo, context) {
+  for (const tree of repo.list.slice(1)) context.attempt(() => planWorktree(repo, tree, context))
 }
 
-function switchBranch(
-  { root, primary, baseRef, occupied, git, base, branches, tip },
-  { opt, report, action },
-) {
+function planWorktree(repo, tree, { opt, action, report, old }) {
+  const { active, git, occupied, worktreeBranches } = repo
+  if (tree === active) return report('Kept current worktree', tree.worktree)
+  if (tree.locked) return report('Kept locked worktree', tree.worktree)
+  if (tree.prunable || !tree.HEAD) return report('Skipped unavailable worktree', tree.worktree)
+  const worktreeGit = gitAt(tree.worktree)
+  if (!oldRef(old, worktreeGit, 'HEAD', worktreeGit('log', '-1', '--format=%ct'))) return
+  if (busy(tree.worktree)) return report('Kept busy worktree', tree.worktree)
+  const dirty = !clean(worktreeGit, true)
+  const detached = !tree.branch && !git('for-each-ref', '--contains', tree.HEAD, 'refs/heads')
+  if (!opt.force && (dirty || detached))
+    return report('Kept dirty or detached worktree', tree.worktree)
+  const snapshot = checkoutSnapshot(worktreeGit, tree.worktree, true)
+  const branch = tree.branch?.slice(11) ?? 'detached HEAD'
+  const warning = dirty ? ' · discards local or ignored files' : ''
+  action(
+    `remove worktree ${tree.worktree} (${branch} @ ${tree.HEAD.slice(0, 10)})${warning}`,
+    () => removeWorktree(git, tree, worktreeGit, snapshot, opt.force),
+    [],
+    [tree.HEAD, snapshot],
+  )
+  occupied.delete(tree.branch)
+  if (tree.branch) worktreeBranches.add(tree.branch)
+}
+
+function removeWorktree(git, tree, worktreeGit, snapshot, force) {
+  if (
+    busy(tree.worktree) ||
+    worktreeGit('rev-parse', 'HEAD') !== tree.HEAD ||
+    worktreeGit('rev-parse', '--symbolic-full-name', 'HEAD') !== (tree.branch ?? 'HEAD') ||
+    realpathSync(tree.worktree) !== tree.worktree ||
+    checkoutSnapshot(worktreeGit, tree.worktree, true) !== snapshot
+  )
+    throw Error(`Changed ${tree.worktree}`)
+  git('worktree', 'remove', ...(force ? ['--force'] : []), '--', tree.worktree)
+  if (existsSync(tree.worktree) || trees(git).some((item) => item.worktree === tree.worktree))
+    throw Error(`Still present ${tree.worktree}`)
+}
+
+function planCheckout(repo, { opt, report, action }) {
+  const { root, primary, baseRef, occupied, git, base, branches, tip } = repo
   if (!primary.branch) return report('Kept detached HEAD', primary.HEAD.slice(0, 10))
   if (primary.branch !== baseRef && occupied.has(baseRef))
     return report(`Kept ${primary.branch.slice(11)} · ${base} is checked out elsewhere`)
@@ -179,6 +184,25 @@ function switchBranch(
   if (primary.branch === baseRef && !changes) return report('Already on', base)
   if (changes && busy(root)) return report('Kept busy checkout', root)
   if (!discard && !clean(git)) return report('Kept dirty checkout', primary.branch.slice(11))
+  assertNoGitOperation(git, root)
+  const localBase = branches.find((line) => line.startsWith(`${baseRef} `))
+  const snapshot = checkoutSnapshot(git, root, false)
+  action(
+    discard
+      ? `discard uncommitted changes on ${base} · keep local HEAD ${primary.HEAD.slice(0, 10)}`
+      : `switch from ${primary.branch.slice(11)} to ${base}`,
+    () => {
+      verifyCheckout(repo, snapshot)
+      if (discard) discardChanges(repo, changes)
+      else switchToBase(repo, localBase)
+    },
+    describeChanges(changes),
+    [primary.HEAD, snapshot, localBase ?? tip],
+  )
+  if (primary.branch !== baseRef) occupied.delete(primary.branch)
+}
+
+function assertNoGitOperation(git, root) {
   for (const state of [
     'MERGE_HEAD',
     'CHERRY_PICK_HEAD',
@@ -190,93 +214,92 @@ function switchBranch(
   ])
     if (existsSync(resolve(root, git('rev-parse', '--git-path', state))))
       throw Error(`Operation in progress at ${root}`)
-  const snapshot = checkoutSnapshot(git, root, false)
-  action(
-    discard
-      ? `discard uncommitted changes on ${base} · keep local HEAD ${primary.HEAD.slice(0, 10)}`
-      : `switch from ${primary.branch.slice(11)} to ${base}`,
-    () => {
-      if (
-        git('rev-parse', 'HEAD') !== primary.HEAD ||
-        git('symbolic-ref', 'HEAD') !== primary.branch ||
-        checkoutSnapshot(git, root, false) !== snapshot
-      )
-        throw Error('Checkout changed')
-      if (discard) {
-        if (busy(root) || checkoutStatus(git) !== changes) throw Error('Checkout changed or busy')
-        git('clean', '-fd')
-        git('reset', '--hard', 'HEAD')
-        return
-      }
-      if (branches.some((line) => line.startsWith(`${baseRef} `)))
-        git('switch', '--no-guess', '--no-overwrite-ignore', base)
-      else git('switch', '--no-overwrite-ignore', '--track', `origin/${base}`)
-      if (git('symbolic-ref', 'HEAD') !== baseRef) throw Error('Unexpected branch')
-    },
-    changes
-      ? changes
-          .split('\n')
-          .map(
-            (line) =>
-              `${line.startsWith('??') || line.startsWith('A') ? 'delete' : 'restore HEAD'} · ${line}`,
-          )
-      : [],
-    [primary.HEAD, snapshot, branches.find((line) => line.startsWith(`${baseRef} `)) ?? tip],
-  )
-  if (primary.branch !== baseRef) occupied.delete(primary.branch)
 }
 
-function removeBranches(
-  { branches, baseRef, occupied, active, git, merged, worktreeBranches },
-  { opt, old, attempt, report, action },
-) {
-  for (const line of branches)
-    attempt(() => {
-      const [ref, sha, date] = line.split(' ')
-      if (
-        !ref ||
-        (!opt.branches && !worktreeBranches.has(ref)) ||
-        ref === baseRef ||
-        occupied.has(ref) ||
-        ref === active?.branch ||
-        !oldRef(old, git, ref, date)
-      )
-        return
-      if (!opt.force && !merged.has(ref)) return report('Kept unmerged', ref)
-      const name = ref.slice(11)
-      const status = merged.has(ref) ? 'merged into' : 'UNMERGED against'
-      action(
-        `delete branch ${name} (${sha.slice(0, 10)} · ${status} origin/${baseRef.slice(11)})`,
-        () => {
-          if (git('rev-parse', ref) !== sha) throw Error(`Changed ${ref}`)
-          git('branch', opt.force ? '-D' : '-d', '--', name)
-          if (git('for-each-ref', '--format=%(refname)', ref).split('\n').includes(ref))
-            throw Error(`Still present ${ref}`)
-        },
-        [],
-        sha,
-      )
-    })
-}
-
-function dropStashes(git, { old, attempt, action }) {
-  const entries = git('stash', 'list', '--format=%H %ct %gs').split('\n')
-  entries.reverse().forEach((line, i) => {
-    attempt(() => {
-      const [sha, date, ...message] = line.split(' ')
-      if (!sha || !old(Number(date) * 1000)) return
-      const ref = `stash@{${entries.length - i - 1}}`
-      action(
-        `drop ${ref} (${sha.slice(0, 10)}) · ${message.join(' ')}`,
-        () => {
-          if (git('rev-parse', ref) !== sha) throw Error(`Changed ${ref}`)
-          git('stash', 'drop', ref)
-        },
-        [],
-        sha,
-      )
-    })
+function describeChanges(changes) {
+  if (!changes) return []
+  return changes.split('\n').map((line) => {
+    const remove = line.startsWith('??') || line.startsWith('A')
+    return `${remove ? 'delete' : 'restore HEAD'} · ${line}`
   })
+}
+
+function verifyCheckout({ git, root, primary }, snapshot) {
+  if (
+    git('rev-parse', 'HEAD') !== primary.HEAD ||
+    git('symbolic-ref', 'HEAD') !== primary.branch ||
+    checkoutSnapshot(git, root, false) !== snapshot
+  )
+    throw Error('Checkout changed')
+}
+
+function discardChanges({ git, root }, changes) {
+  if (busy(root) || checkoutStatus(git) !== changes) throw Error('Checkout changed or busy')
+  git('clean', '-fd')
+  git('reset', '--hard', 'HEAD')
+}
+
+function switchToBase({ git, base, baseRef }, localBase) {
+  if (localBase) git('switch', '--no-guess', '--no-overwrite-ignore', base)
+  else git('switch', '--no-overwrite-ignore', '--track', `origin/${base}`)
+  if (git('symbolic-ref', 'HEAD') !== baseRef) throw Error('Unexpected branch')
+}
+
+function planBranches(repo, context) {
+  for (const line of repo.branches) context.attempt(() => planBranch(repo, line, context))
+}
+
+function planBranch(repo, line, { opt, old, report, action }) {
+  const { baseRef, occupied, active, git, merged, worktreeBranches } = repo
+  const [ref, sha, date] = line.split(' ')
+  if (
+    !ref ||
+    (!opt.branches && !worktreeBranches.has(ref)) ||
+    ref === baseRef ||
+    occupied.has(ref) ||
+    ref === active?.branch ||
+    !oldRef(old, git, ref, date)
+  )
+    return
+  if (!opt.force && !merged.has(ref)) return report('Kept unmerged', ref)
+  const name = ref.slice(11)
+  const status = merged.has(ref) ? 'merged into' : 'UNMERGED against'
+  action(
+    `delete branch ${name} (${sha.slice(0, 10)} · ${status} origin/${baseRef.slice(11)})`,
+    () => deleteBranch(git, ref, sha, opt.force),
+    [],
+    sha,
+  )
+}
+
+function deleteBranch(git, ref, sha, force) {
+  if (git('rev-parse', ref) !== sha) throw Error(`Changed ${ref}`)
+  git('branch', force ? '-D' : '-d', '--', ref.slice(11))
+  if (git('for-each-ref', '--format=%(refname)', ref).split('\n').includes(ref))
+    throw Error(`Still present ${ref}`)
+}
+
+function planStashes(git, context) {
+  const entries = git('stash', 'list', '--format=%H %ct %gs').split('\n')
+  // Drop older stashes first so the remaining stash numbers stay valid.
+  for (let i = entries.length - 1; i >= 0; i--)
+    context.attempt(() => planStash(git, `stash@{${i}}`, entries[i], context))
+}
+
+function planStash(git, ref, line, { old, action }) {
+  const [sha, date, ...message] = line.split(' ')
+  if (!sha || !old(Number(date) * 1000)) return
+  action(
+    `drop ${ref} (${sha.slice(0, 10)}) · ${message.join(' ')}`,
+    () => dropStash(git, ref, sha),
+    [],
+    sha,
+  )
+}
+
+function dropStash(git, ref, sha) {
+  if (git('rev-parse', ref) !== sha) throw Error(`Changed ${ref}`)
+  git('stash', 'drop', ref)
 }
 
 function oldRef(old, g, ref, fallback) {
