@@ -1,205 +1,136 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs'
-import { join, resolve, sep } from 'node:path'
+import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 
 const execAsync = promisify(execFile)
 const concurrency = 4
+const fetchOptions = ['--no-tags', '--no-recurse-submodules', '--no-write-fetch-head']
 
-export async function cleanRepositories(context) {
-  const paths = repositoryPaths(context)
+export async function cleanRepositories(dirs, context) {
+  const roots = new Set()
+  for (const dir of dirs) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+      const path = join(dir, entry.name)
+      if (lstatSync(join(path, '.git'), { throwIfNoEntry: false })?.isDirectory())
+        roots.add(realpathSync(path))
+    }
+  }
+
+  const paths = [...roots]
   for (let i = 0; i < paths.length; i += concurrency) {
     const batch = paths.slice(i, i + concurrency)
-    const results = await Promise.allSettled(batch.map(checkOrigin))
-    for (const [index, result] of results.entries())
-      context.group(batch[index], () => {
-        if (result.status === 'rejected') throw result.reason
-        cleanRepository(batch[index], result.value, context)
-      })
+    const bases = await Promise.all(batch.map(defaultBranch))
+    for (const [index, root] of batch.entries()) cleanRepository(root, bases[index], context)
   }
 }
 
-function repositoryPaths(context) {
-  const { opt, attempt } = context
-  const roots = new Set()
-  const visit = (path) => attempt(() => roots.add(repositoryRoot(path)))
-  if (opt['repos-dir']) {
-    for (const dir of new Set(opt['repos-dir'].map((path) => resolve(path)))) {
-      const repositories = scanDirectory(dir)
-      const count = repositories.length
-      context.report(
-        count
-          ? `Scanning ${count} ${count === 1 ? 'repository' : 'repositories'} under ${dir}`
-          : `No repositories found directly under ${dir}`,
-      )
-      repositories.forEach(visit)
-    }
-  } else opt.repo.forEach(visit)
-  return [...roots]
-}
-
-function repositoryRoot(path) {
-  try {
-    const primary = trees(gitAt(path))[0]
-    if (!primary || primary.bare) throw Error(`Expected a non-bare repository at ${path}`)
-    return realpathSync(primary.worktree)
-  } catch (error) {
-    if (!error.stderr?.includes('fatal: not a git repository')) throw error
-    throw Error(
-      `Not inside a Git repository: ${path}\nRun inside a repository or use --repo PATH or --repos-dir PATH.`,
-    )
-  }
-}
-
-function scanDirectory(dir) {
-  const repositories = []
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name.startsWith('.')) continue
-    const path = join(dir, entry.name)
-    if (
-      entry.isDirectory() &&
-      lstatSync(join(path, '.git'), { throwIfNoEntry: false })?.isDirectory()
-    )
-      repositories.push(path)
-  }
-  return repositories
-}
-
-async function checkOrigin(root) {
+async function defaultBranch(root) {
   const run = (...args) => execAsync('git', args, gitOptions(root))
-  const { stdout: remote } = await run('ls-remote', '--symref', 'origin', 'HEAD')
-  const base = remote.match(/^ref: refs\/heads\/(.+)\tHEAD$/m)?.[1]
-  const tip = remote.match(/^([0-9a-f]+)\tHEAD$/m)?.[1]
-  if (!base || !tip) throw Error('Unknown origin HEAD')
-  await run(
-    'fetch',
-    '--no-tags',
-    '--no-recurse-submodules',
-    '--no-write-fetch-head',
-    'origin',
-    `refs/heads/${base}:refs/remotes/origin/${base}`,
-  )
-  return { base, tip }
+  const { stdout: remotes } = await run('remote')
+  if (!remotes.split('\n').includes('origin')) return
+
+  const { stdout } = await run('ls-remote', '--symref', 'origin', 'HEAD')
+  const base = stdout.match(/^ref: refs\/heads\/(.+)\tHEAD$/m)?.[1]
+  if (!base) throw Error(`Unknown origin HEAD at ${root}`)
+
+  return base
 }
 
-function cleanRepository(root, origin, context) {
-  const { opt } = context
-  const repo = inspectRepository(root, origin)
-  context.section('Worktrees', () => planWorktrees(repo, context))
-  if (opt.hard) context.section('Checkout', () => planCheckout(repo, context))
-  context.section('Local branches', () => planBranches(repo, context))
-  if (opt.hard) context.section('Stashes', () => planStashes(repo.git, context))
-}
-
-function inspectRepository(root, { base, tip }) {
-  const current = process.cwd()
+function cleanRepository(root, base, context) {
   const git = gitAt(root)
-  const list = trees(git)
-  const primary = list[0]
+  const [primary, ...linked] = trees(git)
   if (!primary || primary.bare || realpathSync(primary.worktree) !== root)
     throw Error(`Repository changed at ${root}`)
-  const active = list.find((t) => current === t.worktree || current.startsWith(t.worktree + sep))
-  if (git('rev-parse', '--verify', `refs/remotes/origin/${base}`) !== tip)
-    throw Error('Origin changed during the scan. Preview again.')
-  const baseRef = `refs/heads/${base}`
-  const occupied = new Set(list.map((t) => t.branch))
-  const merged = new Set(
-    git('for-each-ref', `--merged=${tip}`, '--format=%(refname)', 'refs/heads').split('\n'),
-  )
-  const branches = git(
+
+  const baseRef = base ? `refs/heads/${base}` : primary.branch
+  const occupied = new Set()
+  const recent = new Set()
+  for (const tree of linked) {
+    if (!planWorktree(git, tree, recent, context)) occupied.add(tree.branch)
+  }
+
+  const refs = git(
     'for-each-ref',
     '--format=%(refname) %(objectname) %(committerdate:unix)',
     'refs/heads',
-  ).split('\n')
+  )
+  if (!refs) return
 
-  return {
-    tip,
-    primary,
-    root,
-    git,
-    list,
-    active,
-    base,
-    baseRef,
-    occupied,
-    merged,
-    branches,
+  const oldHead = checkHead(git, recent, context)
+  for (const line of refs.split('\n')) {
+    const [ref, sha, date] = line.split(' ')
+    if (ref === baseRef || occupied.has(ref) || recent.has(ref) || !oldRef(git, ref, date, context))
+      continue
+
+    let checkout
+    if (ref === primary.branch) {
+      if (!oldHead) continue
+      checkout = planCheckout(git, primary, base, occupied.has(baseRef), context.old)
+      if (!checkout) continue
+    }
+
+    context.add('branches', () => {
+      checkout?.()
+      if (git('rev-parse', ref) !== sha) throw Error(`Changed ${ref}`)
+      git('branch', '-D', '--', ref.slice(11))
+    })
   }
 }
 
-function planWorktrees(repo, context) {
-  for (const tree of repo.list.slice(1)) context.attempt(() => planWorktree(repo, tree, context))
-}
+function planWorktree(git, tree, recent, context) {
+  if (tree.prunable || !tree.HEAD) return
 
-function planWorktree(repo, tree, { opt, action, report, old }) {
-  const { active, git, occupied } = repo
-  if (tree === active) return report('Kept current worktree', tree.worktree)
-  if (tree.locked) return report('Kept locked worktree', tree.worktree)
-  if (tree.prunable || !tree.HEAD) return report('Skipped unavailable worktree', tree.worktree)
   const worktreeGit = gitAt(tree.worktree)
-  if (!oldRef(old, worktreeGit, 'HEAD', worktreeGit('log', '-1', '--format=%ct'))) return
-  if (busy(tree.worktree)) return report('Kept busy worktree', tree.worktree)
-  const dirty = !clean(worktreeGit, true)
-  const detached = !tree.branch && !git('for-each-ref', '--contains', tree.HEAD, 'refs/heads')
-  if (!opt.hard && (dirty || detached))
-    return report('Kept dirty or detached worktree', tree.worktree)
+  if (!checkHead(worktreeGit, recent, context)) return
   const snapshot = checkoutSnapshot(worktreeGit, tree.worktree, true)
-  const branch = tree.branch?.slice(11) ?? 'detached HEAD'
-  const warning = dirty ? ' · discards local or ignored files' : ''
-  action(
-    `remove worktree ${tree.worktree} (${branch} @ ${tree.HEAD.slice(0, 10)})${warning}`,
-    () => removeWorktree(git, tree, worktreeGit, snapshot, opt.hard),
-    [],
-    [tree.HEAD, snapshot],
-  )
-  occupied.delete(tree.branch)
+  if (!context.old(snapshot.modified)) return
+
+  context.add('worktrees', () => {
+    verifyCheckout(worktreeGit, tree, snapshot, true)
+    git('worktree', 'remove', '--force', ...(tree.locked ? ['--force'] : []), '--', tree.worktree)
+    if (existsSync(tree.worktree)) throw Error(`Still present ${tree.worktree}`)
+  })
+
+  return true
 }
 
-function removeWorktree(git, tree, worktreeGit, snapshot, force) {
+function planCheckout(git, primary, base, baseInUse, old) {
+  const root = primary.worktree
+  const snapshot = checkoutSnapshot(git, root, false)
+  if (!old(snapshot.modified)) return
+  assertNoGitOperation(git, root)
+  const detach = snapshot.dirty || baseInUse
+
+  return () => {
+    const create = !detach && !git('branch', '--list', '--', base)
+    if (create)
+      git('fetch', ...fetchOptions, 'origin', `refs/heads/${base}:refs/remotes/origin/${base}`)
+
+    verifyCheckout(git, primary, snapshot, false)
+
+    // Detaching keeps primary checkout edits intact when deleting its branch.
+    if (detach) git('switch', '--detach')
+    else if (create) git('switch', '--no-overwrite-ignore', '--track', `origin/${base}`)
+    else git('switch', '--no-guess', '--no-overwrite-ignore', base)
+  }
+}
+
+function verifyCheckout(git, tree, snapshot, ignored) {
   if (
-    busy(tree.worktree) ||
-    worktreeGit('rev-parse', 'HEAD') !== tree.HEAD ||
-    worktreeGit('rev-parse', '--symbolic-full-name', 'HEAD') !== (tree.branch ?? 'HEAD') ||
+    git('rev-parse', 'HEAD') !== tree.HEAD ||
+    git('rev-parse', '--symbolic-full-name', 'HEAD') !== (tree.branch ?? 'HEAD') ||
     realpathSync(tree.worktree) !== tree.worktree ||
-    checkoutSnapshot(worktreeGit, tree.worktree, true) !== snapshot
+    checkoutSnapshot(git, tree.worktree, ignored).hash !== snapshot.hash
   )
     throw Error(`Changed ${tree.worktree}`)
-  git('worktree', 'remove', ...(force ? ['--force'] : []), '--', tree.worktree)
-  if (existsSync(tree.worktree) || trees(git).some((item) => item.worktree === tree.worktree))
-    throw Error(`Still present ${tree.worktree}`)
-}
-
-function planCheckout(repo, { report, action }) {
-  const { root, primary, baseRef, occupied, git, base, branches, tip } = repo
-  if (!primary.branch) return report('Kept detached HEAD', primary.HEAD.slice(0, 10))
-  if (primary.branch !== baseRef && occupied.has(baseRef))
-    return report(`Kept ${primary.branch.slice(11)} · ${base} is checked out elsewhere`)
-  const discard = primary.branch === baseRef
-  const changes = discard ? checkoutStatus(git) : ''
-  if (primary.branch === baseRef && !changes) return report('Already on', base)
-  if (changes && busy(root)) return report('Kept busy checkout', root)
-  if (!discard && !clean(git)) return report('Kept dirty checkout', primary.branch.slice(11))
-  assertNoGitOperation(git, root)
-  const localBase = branches.find((line) => line.startsWith(`${baseRef} `))
-  const snapshot = checkoutSnapshot(git, root, false)
-  action(
-    discard
-      ? `discard uncommitted changes on ${base} · keep local HEAD ${primary.HEAD.slice(0, 10)}`
-      : `switch from ${primary.branch.slice(11)} to ${base}`,
-    () => {
-      verifyCheckout(repo, snapshot)
-      if (discard) discardChanges(repo, changes)
-      else switchToBase(repo, localBase)
-    },
-    describeChanges(changes),
-    [primary.HEAD, snapshot, localBase ?? tip],
-  )
-  if (primary.branch !== baseRef) occupied.delete(primary.branch)
 }
 
 function assertNoGitOperation(git, root) {
-  for (const state of [
+  const dir = git('rev-parse', '--absolute-git-dir')
+  const states = [
     'MERGE_HEAD',
     'CHERRY_PICK_HEAD',
     'REVERT_HEAD',
@@ -207,98 +138,29 @@ function assertNoGitOperation(git, root) {
     'rebase-apply',
     'rebase-merge',
     'sequencer',
-  ])
-    if (existsSync(resolve(root, git('rev-parse', '--git-path', state))))
-      throw Error(`Operation in progress at ${root}`)
+  ]
+  if (states.some((state) => existsSync(join(dir, state))))
+    throw Error(`Operation in progress at ${root}`)
 }
 
-function describeChanges(changes) {
-  if (!changes) return []
-  return changes.split('\n').map((line) => {
-    const remove = line.startsWith('??') || line.startsWith('A')
-    return `${remove ? 'delete' : 'restore HEAD'} · ${line}`
-  })
+function checkHead(git, recent, context) {
+  if (!context.days) return true
+  // Switching to an existing branch leaves its own reflog unchanged.
+  const entries = git('reflog', 'show', '--date=unix', '--format=%gD %gs', 'HEAD')
+  for (const line of entries.split('\n')) {
+    const match = line.match(/@\{(\d+)\} checkout: moving from (\S+) to (\S+)$/)
+    if (match && !context.old(Number(match[1]) * 1000)) {
+      recent.add(`refs/heads/${match[2]}`)
+      recent.add(`refs/heads/${match[3]}`)
+    }
+  }
+  const date = entries.match(/^HEAD@\{(\d+)\}/)?.[1] ?? git('log', '-1', '--format=%ct')
+  return context.old(Number(date) * 1000)
 }
 
-function verifyCheckout({ git, root, primary }, snapshot) {
-  if (
-    git('rev-parse', 'HEAD') !== primary.HEAD ||
-    git('symbolic-ref', 'HEAD') !== primary.branch ||
-    checkoutSnapshot(git, root, false) !== snapshot
-  )
-    throw Error('Checkout changed')
-}
-
-function discardChanges({ git, root }, changes) {
-  if (busy(root) || checkoutStatus(git) !== changes) throw Error('Checkout changed or busy')
-  git('clean', '-fd')
-  git('reset', '--hard', 'HEAD')
-}
-
-function switchToBase({ git, base, baseRef }, localBase) {
-  if (localBase) git('switch', '--no-guess', '--no-overwrite-ignore', base)
-  else git('switch', '--no-overwrite-ignore', '--track', `origin/${base}`)
-  if (git('symbolic-ref', 'HEAD') !== baseRef) throw Error('Unexpected branch')
-}
-
-function planBranches(repo, context) {
-  for (const line of repo.branches) context.attempt(() => planBranch(repo, line, context))
-}
-
-function planBranch(repo, line, { opt, old, report, action }) {
-  const { baseRef, occupied, active, git, merged } = repo
-  const [ref, sha, date] = line.split(' ')
-  if (
-    !ref ||
-    ref === baseRef ||
-    occupied.has(ref) ||
-    ref === active?.branch ||
-    !oldRef(old, git, ref, date)
-  )
-    return
-  if (!opt.hard && !merged.has(ref)) return report('Kept unmerged', ref)
-  const name = ref.slice(11)
-  const status = merged.has(ref) ? 'merged into' : 'UNMERGED against'
-  action(
-    `delete branch ${name} (${sha.slice(0, 10)} · ${status} origin/${baseRef.slice(11)})`,
-    () => deleteBranch(git, ref, sha, opt.hard),
-    [],
-    sha,
-  )
-}
-
-function deleteBranch(git, ref, sha, force) {
-  if (git('rev-parse', ref) !== sha) throw Error(`Changed ${ref}`)
-  git('branch', force ? '-D' : '-d', '--', ref.slice(11))
-  if (git('for-each-ref', '--format=%(refname)', ref).split('\n').includes(ref))
-    throw Error(`Still present ${ref}`)
-}
-
-function planStashes(git, context) {
-  const entries = git('stash', 'list', '--format=%H %ct %gs').split('\n')
-  // Drop older stashes first so the remaining stash numbers stay valid.
-  for (let i = entries.length - 1; i >= 0; i--)
-    context.attempt(() => planStash(git, `stash@{${i}}`, entries[i], context))
-}
-
-function planStash(git, ref, line, { old, action }) {
-  const [sha, date, ...message] = line.split(' ')
-  if (!sha || !old(Number(date) * 1000)) return
-  action(
-    `drop ${ref} (${sha.slice(0, 10)}) · ${message.join(' ')}`,
-    () => dropStash(git, ref, sha),
-    [],
-    sha,
-  )
-}
-
-function dropStash(git, ref, sha) {
-  if (git('rev-parse', ref) !== sha) throw Error(`Changed ${ref}`)
-  git('stash', 'drop', ref)
-}
-
-function oldRef(old, g, ref, fallback) {
-  const entry = g('reflog', 'show', '-1', '--date=unix', '--format=%gD', ref)
+function oldRef(git, ref, fallback, { old, days }) {
+  if (!days) return true
+  const entry = git('reflog', 'show', '-1', '--date=unix', '--format=%gD', ref)
   return old(Number(entry.match(/@\{(\d+)\}$/)?.[1] ?? fallback) * 1000)
 }
 
@@ -316,21 +178,6 @@ function trees(git) {
     )
 }
 
-function clean(git, ignored = false) {
-  return !checkoutStatus(git, ignored)
-}
-
-function checkoutStatus(git, ignored = false) {
-  return git(
-    'status',
-    '--porcelain',
-    '--no-renames',
-    '--untracked-files=all',
-    '--ignore-submodules=none',
-    ...(ignored ? ['--ignored=matching'] : []),
-  )
-}
-
 // A porcelain status alone cannot distinguish two edits to the same path.
 function checkoutSnapshot(git, root, ignored) {
   const hash = createHash('sha256')
@@ -344,26 +191,21 @@ function checkoutSnapshot(git, root, ignored) {
     '--ignore-submodules=none',
     ...(ignored ? ['--ignored=traditional'] : []),
   )
+  let modified = 0
   for (const line of status.split('\0')) {
     if (!line) continue
-    const stat = lstatSync(join(root, line.slice(3)), { bigint: true, throwIfNoEntry: false })
+    let path = join(root, line.slice(3))
+    let stat = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+    // A deleted file leaves its last change on the containing directory.
+    while (!stat && path !== root) {
+      path = dirname(path)
+      stat = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+    }
+    modified = Math.max(modified, Number(stat.mtimeMs))
     hash.update(JSON.stringify(line))
-    if (stat) hash.update([stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':'))
+    hash.update([stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':'))
   }
-  return hash.digest('hex')
-}
-
-function busy(path) {
-  const output = execFileSync('lsof', ['-nP', '-u', String(process.getuid()), '-F0fn'], {
-    encoding: 'utf8',
-    maxBuffer: 32 << 20,
-  })
-  const paths = output
-    .split('\0')
-    .filter((field) => field.startsWith('n'))
-    .map((field) => field.slice(1))
-  if (!paths.includes(process.cwd())) throw Error('Cannot verify open files and active directories')
-  return paths.some((dir) => dir === path || dir.startsWith(path + sep))
+  return { hash: hash.digest('hex'), modified, dirty: Boolean(status) }
 }
 
 function gitOptions(cwd) {

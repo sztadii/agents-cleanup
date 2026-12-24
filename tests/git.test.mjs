@@ -3,400 +3,259 @@ import { execFileSync } from 'node:child_process'
 import {
   closeSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
   realpathSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { cleanRepositories } from '../src/git.mjs'
 
 const cli = fileURLToPath(new URL('../cleanup.mjs', import.meta.url))
 
-test('no arguments without configuration and help flags show usage', (t) => {
+test('help lists the supported arguments', (t) => {
   const { home, run } = fixture(t)
-  const output = run(home, process.execPath, cli)
-  assert.match(output, /Preview by default/)
-  assert.match(output, /Modes[\s\S]*--soft[\s\S]*--hard\b[\s\S]*Repositories[\s\S]*Options/)
-  assert.doesNotMatch(output, /planned|completed/)
-  assert.ok(!output.includes('\x1b'))
-  writeFileSync(join(home, 'agents-cleanup.json'), '{')
-  for (const flag of ['--help', '-h']) assert.equal(run(home, process.execPath, cli, flag), output)
+  for (const flag of ['--help', '-h']) {
+    const output = run(home, process.execPath, cli, flag)
+    assert.match(output, /--repos-dir[\s\S]*--days/)
+    assert.doesNotMatch(output, /--soft|--hard|--repo /)
+  }
 })
 
-test('a mode is required and explicit soft overrides configured hard', (t) => {
-  const { home, repo, git, run } = fixture(t)
-  const execute = (...args) => run(home, process.execPath, cli, ...args)
-  assert.throws(() => execute('--repo', repo), /Choose --soft or --hard/)
-  writeFileSync(join(home, 'agents-cleanup.json'), JSON.stringify({ repo, hard: true }))
+test('only command-line arguments control cleanup', (t) => {
+  const { home, git, clean, branches } = fixture(t)
+  writeFileSync(join(home, 'agents-cleanup.json'), '{"days":0,"apply":true}')
   git('branch', 'fresh')
-  assert.match(execute(), /1 planned/)
-  assert.match(execute('--soft'), /0 planned/)
+  assert.match(clean(home), /To remove\nBranches: 0/)
+  assert.match(clean(home, '--days', '0'), /To remove\nBranches: 1/)
+  assert.deepEqual(branches(), ['fresh', 'trunk'])
 })
 
-test('configured modes default to preview and support explicit and configured apply', (t) => {
-  const { home, git, run, branches } = fixture(t)
+test('invalid options stop cleanup before scanning', (t) => {
+  const { home, run } = fixture(t)
   const execute = (...args) => run(home, process.execPath, cli, ...args)
-  const file = join(home, 'agents-cleanup.json')
-  const config = { soft: true, 'repos-dir': ['~/workspace'], days: 0 }
-  writeFileSync(file, JSON.stringify(config))
-  git('branch', 'merged')
-  assert.match(execute(), /1 planned/)
-  assert.match(execute('apply'), /1 completed/)
-  assert.deepEqual(branches(), ['trunk'])
-  writeFileSync(file, JSON.stringify({ ...config, apply: true }))
-  git('branch', 'another')
-  assert.match(execute(), /1 completed/)
-  assert.deepEqual(branches(), ['trunk'])
-  git('branch', 'before-check')
+  for (const flag of ['soft', 'hard', 'repo', 'all-repos', 'stashes', 'force'])
+    assert.throws(() => execute(`--${flag}`), /Unknown option/)
+  for (const days of ['-1', '0.5', '', 'abc', '100001'])
+    assert.throws(() => execute(`--days=${days}`), /Invalid --days/)
+  assert.throws(() => execute('--repos-dir', ''), /Expected a repository directory/)
   assert.throws(() => execute('check', '--apply'), /Cannot combine/)
-  assert.match(execute('check'), /1 planned/)
-  assert.deepEqual(branches(), ['before-check', 'trunk'])
-  git('branch', 'after-check')
-  assert.match(execute(), /2 completed/)
-  assert.deepEqual(branches(), ['trunk'])
 })
 
-test('soft with configured apply runs immediately but still aborts on scan errors', (t) => {
-  const { home, repo, git, run, branches } = fixture(t)
-  const execute = () => run(home, process.execPath, cli, '--soft')
-  const file = join(home, 'agents-cleanup.json')
-  git('branch', 'merged')
-  writeFileSync(file, JSON.stringify({ repo: [repo, join(home, 'missing')], days: 0, apply: true }))
-  assert.throws(execute, /Scan failed/)
-  assert.deepEqual(branches(), ['merged', 'trunk'])
-  writeFileSync(file, JSON.stringify({ repo, days: 0, apply: true }))
-  assert.match(execute(), /1 completed/)
-  assert.deepEqual(branches(), ['trunk'])
+test('scan errors stop immediate cleanup before branch deletion', (t) => {
+  const { home, git, run, branches, clean } = fixture(t)
+  git('branch', 'fresh')
+  run(home, 'git', 'clone', 'origin.git', 'workspace/second')
+  run(home, 'git', '-C', 'workspace/second', 'remote', 'set-url', 'origin', join(home, 'missing'))
+  assert.throws(() => clean(home, '--days', '0', '--apply'), /missing/)
+  assert.deepEqual(branches(), ['fresh', 'trunk'])
 })
 
-test('CLI selectors and days replace configured defaults', (t) => {
-  const { home, git, clean } = fixture(t)
-  git('branch', 'merged')
-  writeFileSync(
-    join(home, 'agents-cleanup.json'),
-    JSON.stringify({
-      soft: true,
-      'repos-dir': join(home, 'missing'),
-      days: 30,
-    }),
-  )
-  assert.match(clean(home), /1 planned/)
-  assert.match(clean(home, '--apply'), /1 completed/)
-})
-
-test('home shortcuts and absolute paths produce the same plan', (t) => {
-  const { home, repo, run } = fixture(t)
-  const file = join(home, 'agents-cleanup.json')
-  for (const [key, shortcut, absolute] of [
-    ['repo', '~/workspace/example repo', repo],
-    ['repos-dir', '~', home],
-  ]) {
-    writeFileSync(file, JSON.stringify({ [key]: shortcut, soft: true }))
-    assert.match(run(home, process.execPath, cli), /0 planned/)
-    writeFileSync(file, JSON.stringify({ [key]: absolute, soft: true }))
-    assert.match(run(home, process.execPath, cli, 'apply'), /0 completed/)
-  }
-})
-
-test('configuration rejects relative paths for every repository selector', (t) => {
-  const { home, repo, run } = fixture(t)
-  for (const config of [{ repo: '../repo' }, { 'repos-dir': [home, 'workspace'] }]) {
-    writeFileSync(join(home, 'agents-cleanup.json'), JSON.stringify(config))
-    assert.throws(() => run(home, process.execPath, cli, '--soft'), /expected absolute paths/)
-  }
-  writeFileSync(join(home, 'agents-cleanup.json'), JSON.stringify({ repo, soft: true }))
-  assert.match(run(home, process.execPath, cli), /0 planned/)
-})
-
-test('invalid configuration stops cleanup before scanning', (t) => {
-  const { home, run } = fixture(t)
-  for (const input of [
-    '{',
-    'null',
-    '[]',
-    '{"typo":true}',
-    '{"apply":"false"}',
-    '{"repo":[]}',
-    '{"days":false}',
-  ]) {
-    writeFileSync(join(home, 'agents-cleanup.json'), input)
-    assert.throws(() => run(home, process.execPath, cli, '--soft'), /agents-cleanup.json/)
-  }
-})
-
-test('Git actions outside a repository explain how to select one', (t) => {
-  const { home, run } = fixture(t)
-  for (const args of [[], ['--apply']]) {
-    assert.throws(
-      () => run(home, process.execPath, cli, '--soft', '--repo', home, ...args),
-      (error) => {
-        assert.match(error.stderr, /Not inside a Git repository/)
-        assert.match(error.stderr, /--repo PATH.*--repos-dir PATH/)
-        assert.doesNotMatch(error.stderr, /fatal:|git worktree list/)
-        assert.doesNotMatch(error.stdout, /Claude Code/)
-        return true
-      },
-    )
-  }
-})
-
-test('preview leaves all selected resources intact in hard mode', (t) => {
-  const { home, repo, tree, git, clean, branches } = fixture(t)
-  git('worktree', 'add', '-b', 'linked', tree)
-  git('branch', 'merged')
-  git('switch', '-c', 'topic')
-  writeFileSync(join(repo, 'file'), 'saved')
-  git('stash', 'push')
-  clean(home, '--hard')
-  assert.equal(git('branch', '--show-current'), 'topic')
-  assert.deepEqual(branches(), ['linked', 'merged', 'topic', 'trunk'])
-  assert.ok(existsSync(tree))
-  assert.ok(git('stash', 'list'))
-})
-
-test('preview and apply both refresh a stale origin before selecting branches', (t) => {
+test('only restoring a missing default branch fetches the latest origin tip', (t) => {
   const { home, git, run, clean, branches } = fixture(t)
-  git('branch', 'merged')
   const before = git('rev-parse', 'HEAD')
   run(home, 'git', 'clone', 'origin.git', 'other')
   run(home, 'git', '-C', 'other', 'commit', '--allow-empty', '-m', 'Remote change')
   run(home, 'git', '-C', 'other', 'push', 'origin', 'trunk')
   const tip = run(home, 'git', '-C', 'other', 'rev-parse', 'HEAD')
+
+  git('switch', '-c', 'first')
+  clean(home, '--days', '0', '--apply')
+  assert.deepEqual(branches(), ['trunk'])
   assert.equal(git('rev-parse', 'origin/trunk'), before)
-  assert.match(clean(home, '--soft'), /delete branch merged /)
-  assert.equal(git('rev-parse', 'origin/trunk'), tip)
-  assert.equal(git('rev-parse', 'HEAD'), before)
-  assert.deepEqual(branches(), ['merged', 'trunk'])
-  git('update-ref', 'refs/remotes/origin/trunk', before)
-  assert.match(clean(home, '--soft', '--apply'), /delete branch merged /)
-  assert.equal(git('rev-parse', 'origin/trunk'), tip)
+
+  git('switch', '-c', 'second')
+  git('branch', '-D', 'trunk')
+  assert.match(clean(home, '--days', '0'), /Branches: 1/)
+  assert.deepEqual(branches(), ['second'])
+  assert.equal(git('rev-parse', 'origin/trunk'), before)
+
+  assert.match(clean(home, '--days', '0', '--apply'), /Branches: 1/)
   assert.deepEqual(branches(), ['trunk'])
+  assert.equal(git('rev-parse', 'HEAD'), tip)
+  assert.equal(git('rev-parse', '--abbrev-ref', '@{upstream}'), 'origin/trunk')
 })
 
-test('branch cleanup keeps unmerged work and checked-out branches', (t) => {
-  const { tree, git, clean, branches } = fixture(t)
-  git('worktree', 'add', '-b', 'linked', tree)
-  git('branch', 'merged')
-  git('switch', '-c', 'unique')
-  git('commit', '--allow-empty', '-m', 'Unmerged')
-  git('switch', 'trunk')
-  clean(tree, '--soft')
-  clean(tree, '--soft', '--apply')
-  assert.deepEqual(branches(), ['linked', 'trunk', 'unique'])
-  clean(tree, '--hard')
-  clean(tree, '--hard', '--apply')
-  assert.deepEqual(branches(), ['linked', 'trunk'])
-  assert.ok(existsSync(tree))
+test('cleanup protects the current remote default even when origin/HEAD is stale', (t) => {
+  const { home, git, run, clean, branches } = fixture(t)
+  git('branch', 'new-default')
+  git('push', 'origin', 'new-default')
+  run(home, 'git', '-C', 'origin.git', 'symbolic-ref', 'HEAD', 'refs/heads/new-default')
+  assert.equal(git('symbolic-ref', 'refs/remotes/origin/HEAD'), 'refs/remotes/origin/trunk')
+
+  clean(home, '--days', '0', '--apply')
+  assert.deepEqual(branches(), ['new-default'])
+  assert.equal(git('branch', '--show-current'), 'new-default')
 })
 
-test('worktree cleanup protects the current tree and requires hard mode for dirty files', (t) => {
-  const { home, tree, git, clean, branches } = fixture(t)
+test('edits after the scan stop worktree removal', async (t) => {
+  const { home, tree, git } = fixture(t)
   git('worktree', 'add', '-b', 'linked', tree)
-  git('-C', tree, 'commit', '--allow-empty', '-m', 'Unmerged')
-  const file = join(tree, 'unsaved')
-  writeFileSync(file, 'keep')
-  clean(home, '--soft')
-  clean(home, '--soft', '--apply')
+  const file = join(tree, 'file')
+  writeFileSync(file, 'first')
+  const actions = new Map()
+  await cleanRepositories([join(home, 'workspace')], {
+    days: 0,
+    old: () => true,
+    add: (kind, remove) => actions.set(kind, remove),
+  })
+
+  writeFileSync(file, 'updated')
+  assert.throws(actions.get('worktrees'), /Changed/)
   assert.ok(existsSync(file))
-  clean(tree, '--hard')
-  clean(tree, '--hard', '--apply')
-  assert.ok(existsSync(file))
-  assert.deepEqual(branches(), ['linked', 'trunk'])
-  clean(home, '--hard')
-  clean(home, '--hard', '--apply')
-  assert.ok(!existsSync(tree))
-  assert.deepEqual(branches(), ['trunk'])
 })
 
-test('soft removes merged branches with and without worktrees and preserves unmerged branches', (t) => {
-  const { home, tree, git, clean, branches } = fixture(t)
-  git('branch', 'unrelated')
+test('zero includes checked-out, unmerged and dirty work, leaving the default branch and stashes', (t) => {
+  const { home, repo, tree, git, clean, branches } = fixture(t)
   git('worktree', 'add', '-b', 'linked', tree)
-  const other = join(home, 'other')
-  git('worktree', 'add', '-b', 'unique', other)
-  git('-C', other, 'commit', '--allow-empty', '-m', 'Unmerged')
-  const preview = clean(home, '--soft')
-  assert.match(preview, /delete branch linked /)
-  assert.match(preview, /delete branch unrelated /)
-  assert.doesNotMatch(preview, /delete branch unique /)
-  assert.ok(existsSync(tree) && existsSync(other))
-  assert.match(clean(home, '--soft', '--apply'), /4 completed/)
-  assert.ok(!existsSync(tree) && !existsSync(other))
-  assert.deepEqual(branches(), ['trunk', 'unique'])
-})
-
-test('only hard switches to the remote default and drops stashes', (t) => {
-  const { home, repo, git, clean, branches } = fixture(t)
   git('switch', '-c', 'topic')
+  git('commit', '--allow-empty', '-m', 'Unmerged')
   writeFileSync(join(repo, 'file'), 'saved')
   git('stash', 'push')
-  clean(home, '--soft')
-  clean(home, '--soft', '--apply')
-  assert.equal(git('branch', '--show-current'), 'topic')
-  assert.ok(git('stash', 'list'))
-  clean(home, '--hard')
-  clean(home, '--hard', '--apply')
-  assert.equal(git('stash', 'list'), '')
-  assert.equal(git('branch', '--show-current'), 'trunk')
-  assert.deepEqual(branches(), ['trunk'])
-})
-
-test('default age protects new branches, including those pointing at older commits', (t) => {
-  const { home, repo, git, branches, run } = fixture(t)
-  git('branch', 'fresh')
-  const args = [cli, '--repo', repo, '--soft']
-  run(home, process.execPath, ...args)
-  run(home, process.execPath, ...args, '--apply')
-  assert.ok(branches().includes('fresh'))
-})
-
-test('hard in the current repo keeps the starting branch', (t) => {
-  const { repo, git, branches, clean } = fixture(t)
-  git('switch', '-c', 'topic')
-  clean(repo, '--hard')
-  clean(repo, '--hard', '--apply')
-  assert.equal(git('branch', '--show-current'), 'trunk')
-  assert.ok(branches().includes('topic'))
-})
-
-test('removed options are rejected on the command line and in configuration', (t) => {
-  const { home, clean } = fixture(t)
-  for (const flag of [
-    'reset',
-    'hardcore',
-    'worktrees',
-    'branches',
-    'checkout',
-    'stashes',
-    'codex',
-    'claude',
-    'force',
-  ]) {
-    assert.throws(() => clean(home, '--soft', `--${flag}`), /Unknown option/)
-    const file = join(home, 'agents-cleanup.json')
-    writeFileSync(file, JSON.stringify({ [flag]: true }))
-    assert.throws(() => clean(home, '--soft'), /agents-cleanup.json/)
-    rmSync(file)
+  const file = join(tree, 'unsaved')
+  writeFileSync(file, 'local')
+  const fd = openSync(file, 'r')
+  try {
+    assert.match(clean(home, '--days', '0'), /Branches: 2\nWorktrees: 1/)
+    assert.ok(existsSync(tree))
+    assert.deepEqual(branches(), ['linked', 'topic', 'trunk'])
+    assert.match(clean(home, 'apply', '--days', '0'), /Branches: 2\nWorktrees: 1/)
+    assert.ok(!existsSync(tree))
+    assert.deepEqual(branches(), ['trunk'])
+    assert.equal(git('branch', '--show-current'), 'trunk')
+    assert.ok(git('stash', 'list'))
+  } finally {
+    closeSync(fd)
   }
 })
 
-test('soft removes clean worktrees and merged branches without forcing cleanup', (t) => {
-  const { home, repo, tree, git, clean, branches, run } = fixture(t)
+test('zero removes the current linked worktree even if locked', (t) => {
+  const { tree, git, clean, branches } = fixture(t)
   git('worktree', 'add', '-b', 'linked', tree)
-  git('branch', 'merged')
-  git('switch', '-c', 'unique')
-  git('commit', '--allow-empty', '-m', 'Unmerged')
-  git('switch', '-c', 'current')
-  writeFileSync(join(repo, 'file'), 'saved')
-  git('stash', 'push')
-  assert.match(run(home, process.execPath, cli, '--repo', repo, '--soft'), /0 planned/)
-  assert.throws(() => clean(home, '--soft', '--hard'), /--soft.*--hard/)
-  const dirty = join(tree, 'unsaved')
-  writeFileSync(dirty, 'keep')
-  assert.match(clean(home, '--soft'), /1 planned/)
-  rmSync(dirty)
-  assert.match(clean(home, '--soft'), /3 planned/)
-  clean(home, '--soft', '--apply')
+  git('worktree', 'lock', tree)
+  assert.match(clean(tree, '--days', '0'), /Worktrees: 1/)
+  assert.match(clean(tree, 'apply', '--days', '0'), /Branches: 1\nWorktrees: 1/)
   assert.ok(!existsSync(tree))
-  assert.deepEqual(branches(), ['current', 'trunk', 'unique'])
-  assert.equal(git('branch', '--show-current'), 'current')
-  assert.ok(git('stash', 'list'))
+  assert.deepEqual(branches(), ['trunk'])
 })
 
-test('hard discards default branch edits without moving local HEAD', (t) => {
-  const { home, repo, git, clean } = fixture(t)
-  git('commit', '--allow-empty', '-m', 'Local only')
-  const head = git('rev-parse', 'HEAD')
-  for (const name of ['file', 'staged', 'new', 'ignored']) writeFileSync(join(repo, name), 'edit')
-  writeFileSync(join(repo, '.gitignore'), 'ignored\n')
-  git('add', 'staged', 'file')
-  writeFileSync(join(repo, 'file'), 'unstaged')
-  const before = git('status', '--porcelain')
-  const preview = clean(home, '--hard')
-  assert.match(preview, /discard uncommitted changes on trunk/)
-  assert.match(preview, /restore HEAD · MM file/)
-  assert.match(preview, /delete · A {2}staged/)
-  assert.match(preview, /delete · \?\? new/)
-  assert.doesNotMatch(preview, /ignored/)
-  clean(home, '--soft')
-  clean(home, '--soft', '--apply')
-  clean(repo, '--hard')
-  clean(repo, '--hard', '--apply')
-  assert.equal(git('status', '--porcelain'), before)
-  clean(home, '--hard')
-  clean(home, '--hard', '--apply')
-  assert.equal(git('branch', '--show-current'), 'trunk')
-  assert.equal(git('rev-parse', 'HEAD'), head)
-  assert.ok(existsSync(join(repo, 'ignored')))
-  assert.equal(git('status', '--porcelain'), '?? ignored')
-})
-
-test('hard preserves a dirty primary checkout on another branch', (t) => {
-  const { home, repo, git, clean } = fixture(t)
+test('primary edits survive zero days on both the default branch and a topic', (t) => {
+  const { home, repo, git, clean, branches } = fixture(t)
+  writeFileSync(join(repo, 'file'), 'local')
+  assert.match(clean(home, '--days', '0', '--apply'), /Branches: 0/)
+  assert.match(git('status', '--porcelain'), /M file/)
   git('switch', '-c', 'topic')
-  writeFileSync(join(repo, 'file'), 'edit')
-  clean(home, '--hard')
-  clean(home, '--hard', '--apply')
-  assert.equal(git('branch', '--show-current'), 'topic')
+  assert.match(clean(repo, '--days', '0', '--apply'), /Branches: 1/)
+  assert.deepEqual(
+    branches().filter((name) => !name.startsWith('(')),
+    ['trunk'],
+  )
+  assert.equal(git('branch', '--show-current'), '')
   assert.match(git('status', '--porcelain'), /M file/)
 })
 
-test('hard previews before forcing Git cleanup across projects', (t) => {
-  const { home, repo, tree, git, branches, run } = fixture(t)
-  git('worktree', 'add', '-b', 'linked', tree)
-  writeFileSync(join(tree, 'unsaved'), 'local')
-  git('switch', '-c', 'topic')
-  git('commit', '--allow-empty', '-m', 'Unmerged')
-
-  writeFileSync(join(repo, 'file'), 'saved')
-  git('stash', 'push')
-  const hard = (...args) => run(join(home, 'workspace'), process.execPath, cli, '--hard', ...args)
-  assert.match(run(home, process.execPath, cli, '--hard'), /0 planned/)
-  const preview = hard()
-  assert.match(preview, /5 planned/)
-  assert.match(preview, /remove worktree .*linked tree .*linked @ .*discards local/)
-  assert.match(preview, /switch from topic to trunk/)
-  assert.match(preview, /delete branch topic .*UNMERGED/)
-  assert.match(preview, /delete branch linked .*merged/)
-  assert.match(preview, /drop stash@\{0\} .*topic/)
-  assert.ok(git('stash', 'list'))
-  assert.doesNotMatch(hard('--repo', repo), /Codex|Claude/)
-  assert.ok(existsSync(tree))
-  assert.equal(git('branch', '--show-current'), 'topic')
-  hard()
-  hard('--apply')
-  assert.equal(git('stash', 'list'), '')
-  assert.ok(!existsSync(tree))
-  assert.deepEqual(branches(), ['trunk'])
-  const empty = hard('--repo', repo)
-  assert.ok(empty.includes(`${repo}\n  No changes\n`))
-  assert.doesNotMatch(empty, /Worktrees|Checkout|Local branches|Stashes/)
+test('branch age includes creation and recent switches even when the commit is old', (t) => {
+  const { home, git, ago, clean, branches } = fixture(t)
+  ago(8, 'commit', '--allow-empty', '-m', 'Old')
+  ago(8, 'branch', 'stale')
+  ago(3, 'branch', 'three')
+  ago(1, 'branch', 'one')
+  ago(8, 'branch', 'visited')
+  git('branch', 'fresh')
+  git('switch', 'visited')
+  git('switch', 'trunk')
+  assert.match(clean(home), /Branches: 1/)
+  assert.match(clean(home, '--days', '2', '--apply'), /Branches: 2\nWorktrees: 0/)
+  assert.deepEqual(branches(), ['fresh', 'one', 'trunk', 'visited'])
 })
 
-test('directory scans distinguish empty directories from repositories with no changes', (t) => {
-  const { home, repo, run } = fixture(t)
-  const empty = run(home, process.execPath, cli, '--repos-dir', '.', '--soft')
-  assert.ok(empty.includes(`No repositories found directly under ${home}`))
-  const workspace = join(home, 'workspace')
-  for (const output of [
-    run(workspace, process.execPath, cli, '--repos-dir', '.', '--soft'),
-    run(home, process.execPath, cli, '--repos-dir', workspace, '--soft'),
-    run(home, process.execPath, cli, '--repos-dir', workspace, '--soft', '--apply'),
-  ]) {
-    assert.ok(output.includes(`Scanning 1 repository under ${workspace}`))
-    assert.ok(output.includes(`${repo}\n  No changes\n`))
+test('recent HEAD activity protects the primary checkout and its branch', (t) => {
+  const { home, git, ago, clean } = fixture(t)
+  ago(5, 'branch', 'old')
+  git('switch', 'old')
+  assert.match(clean(home, '--days', '2', '--apply'), /Branches: 0/)
+  assert.equal(git('branch', '--show-current'), 'old')
+})
+
+test('an old checked-out branch is removed only after its files age out', (t) => {
+  const { home, repo, git, ago, clean } = fixture(t)
+  ago(5, 'switch', '-c', 'old')
+  const file = join(repo, 'file')
+  writeFileSync(file, 'edit')
+  assert.match(clean(home, '--days', '2', '--apply'), /Branches: 0/)
+  assert.equal(git('branch', '--show-current'), 'old')
+  utimesSync(file, 1, 1)
+  assert.match(clean(home, '--days', '2', '--apply'), /Branches: 1\nWorktrees: 0/)
+  assert.equal(git('branch', '--show-current'), '')
+})
+
+test('worktree age includes HEAD and modified, deleted, ignored and untracked files', (t) => {
+  const { home, repo, git, ago, clean, branches } = fixture(t)
+  writeFileSync(join(repo, '.gitignore'), 'cache\n')
+  git('add', '.gitignore')
+  git('commit', '-m', 'Ignore cache')
+  const paths = ['old', 'young', 'changed', 'deleted', 'untracked', 'ignored']
+  for (const name of paths)
+    ago(name === 'young' ? 1 : 3, 'worktree', 'add', '-b', name, join(home, name))
+  writeFileSync(join(home, 'old', 'file'), 'old changes')
+  utimesSync(join(home, 'old', 'file'), 1, 1)
+  writeFileSync(join(home, 'changed', 'file'), 'new edit')
+  rmSync(join(home, 'deleted', 'file'))
+  writeFileSync(join(home, 'untracked', 'local'), 'new')
+  writeFileSync(join(home, 'ignored', 'cache'), 'new')
+  assert.match(clean(home, '--days', '2', '--apply'), /Branches: 1\nWorktrees: 1/)
+  assert.ok(!existsSync(join(home, 'old')))
+  for (const name of paths.slice(1)) {
+    assert.ok(existsSync(join(home, name)), name)
+    assert.ok(branches().includes(name), name)
   }
+})
+
+test('repositories without origin keep the primary branch and clean local branches', (t) => {
+  const { home, git, clean, branches } = fixture(t)
+  git('remote', 'remove', 'origin')
+  git('branch', 'extra')
+  assert.match(clean(home, '--days', '0', '--apply'), /Branches: 1/)
+  assert.deepEqual(branches(), ['trunk'])
+})
+
+test('default output contains only counts, and apply uses a fresh scan without a cache', (t) => {
+  const { home, git, run, tree } = fixture(t)
+  const execute = (...args) => run(join(home, 'workspace'), process.execPath, cli, ...args)
+  assert.equal(
+    execute(),
+    'To remove\nBranches: 0\nWorktrees: 0\nCodex sessions: 0\nClaude Code sessions: 0',
+  )
+  git('worktree', 'add', '-b', 'linked', tree)
+  for (const dir of ['.codex/sessions', '.claude/projects/example']) {
+    mkdirSync(join(home, dir), { recursive: true })
+    const prefix = dir.startsWith('.codex') ? 'rollout-' : ''
+    writeFileSync(join(home, dir, `${prefix}00000000-0000-4000-8000-000000000001.jsonl`), '')
+  }
+  assert.equal(
+    execute('check', '--days', '0'),
+    'To remove\nBranches: 1\nWorktrees: 1\nCodex sessions: 1\nClaude Code sessions: 1',
+  )
+  git('branch', 'extra')
+  assert.equal(
+    execute('apply', '--days', '0'),
+    'Removed\nBranches: 2\nWorktrees: 1\nCodex sessions: 1\nClaude Code sessions: 1',
+  )
+  assert.ok(!existsSync(join(home, '.cache', 'agents-cleanup')))
+  assert.match(execute('apply', '--days', '0'), /Branches: 0\nWorktrees: 0/)
 })
 
 test('repos-dir selects direct repositories and includes their external worktrees', (t) => {
   const { home, git, run, branches, tree } = fixture(t)
   git('worktree', 'add', '--detach', tree)
   git('branch', 'merged')
-  for (const path of ['company-xyz/project', '.oh-my-zsh', 'workspace/nested/project']) {
+  for (const path of ['company-xyz/project', 'workspace/.oh-my-zsh', 'workspace/nested/project']) {
     run(home, 'git', 'clone', 'origin.git', path)
     run(join(home, path), 'git', 'branch', 'merged')
   }
@@ -405,7 +264,8 @@ test('repos-dir selects direct repositories and includes their external worktree
       home,
       process.execPath,
       cli,
-      '--hard',
+      '--days',
+      '0',
       '--repos-dir',
       'workspace',
       '--repos-dir',
@@ -413,35 +273,20 @@ test('repos-dir selects direct repositories and includes their external worktree
       ...args,
     )
   const output = cleanup('--repos-dir', './workspace')
-  assert.match(output, /3 planned/)
-  assert.ok(output.includes(tree) && existsSync(tree))
-  assert.doesNotMatch(output, /oh-my-zsh|nested/)
+  assert.match(output, /Branches: 2\nWorktrees: 1/)
+  assert.ok(existsSync(tree))
   assert.throws(() => cleanup('--all-repos'), /Unknown option/)
-  assert.throws(() => cleanup('--repo', '.oh-my-zsh'))
-  cleanup()
-  assert.match(cleanup('--apply'), /3 completed/)
+  assert.throws(() => cleanup('--repo', 'workspace/.oh-my-zsh'))
+  assert.match(cleanup('--apply'), /Branches: 2\nWorktrees: 1/)
   assert.ok(!existsSync(tree))
   assert.deepEqual(branches(), ['trunk'])
-  for (const path of ['.oh-my-zsh', 'workspace/nested/project'])
+  for (const path of ['workspace/.oh-my-zsh', 'workspace/nested/project'])
     assert.match(run(join(home, path), 'git', 'branch'), /merged/)
 })
 
-test('automatic scans skip hidden repositories unless explicitly selected', (t) => {
+test('origin checks overlap', (t) => {
   const { home, run } = fixture(t)
-  const hidden = join(home, '.oh-my-zsh')
-  run(home, 'git', 'clone', 'origin.git', hidden)
-  run(hidden, 'git', 'branch', 'merged')
-  const cleanup = (...args) => run(home, process.execPath, cli, ...args)
-  assert.doesNotMatch(cleanup('--hard'), /oh-my-zsh/)
-  assert.doesNotMatch(cleanup('--repos-dir', '.', '--soft'), /oh-my-zsh/)
-  assert.doesNotMatch(cleanup('--repos-dir', '.', '--hard'), /oh-my-zsh/)
-  assert.doesNotMatch(cleanup('--repos-dir', '.', '--hard', '--apply'), /oh-my-zsh/)
-  assert.match(cleanup('--repo', hidden, '--hard'), /delete branch merged/)
-})
-
-test('origin checks overlap and results stay in selection order', (t) => {
-  const { home, repo, run } = fixture(t)
-  run(home, 'git', 'clone', 'origin.git', 'second')
+  run(home, 'git', 'clone', 'origin.git', 'workspace/second')
   const git = run(home, 'which', 'git')
   writeFileSync(
     join(home, 'git'),
@@ -468,19 +313,18 @@ exec "${git}" "$@"
     `PATH=${home}:${process.env.PATH}`,
     process.execPath,
     cli,
-    '--repo',
-    repo,
-    '--repo',
-    'second',
-    '--soft',
+    '--repos-dir',
+    'workspace',
   )
-  assert.match(output, /example repo[\s\S]*\/second/)
+  assert.match(output, /Branches: 0/)
+  assert.ok(existsSync(join(home, 'started')))
 })
 
 function fixture(t) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'cleanup-test-')))
   t.after(() => rmSync(home, { recursive: true, force: true }))
-  writeFileSync(join(home, 'pgrep'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  for (const tool of ['pgrep', 'lsof'])
+    writeFileSync(join(home, tool), '#!/bin/sh\nexit 2\n', { mode: 0o755 })
   const repo = join(home, 'workspace', 'example repo')
   const tree = join(home, 'linked tree')
   const origin = join(home, 'origin.git')
@@ -501,8 +345,16 @@ function fixture(t) {
       stdio: ['ignore', 'pipe', 'pipe'],
     }).trim()
   const git = (...args) => run(repo, 'git', ...args)
+  const ago = (days, ...args) =>
+    run(
+      repo,
+      'env',
+      `GIT_COMMITTER_DATE=${new Date(Date.now() - days * 86400000).toISOString()}`,
+      'git',
+      ...args,
+    )
   const clean = (cwd, ...args) =>
-    run(cwd, process.execPath, cli, ...args, '--repo', repo, '--days', '0')
+    run(cwd, process.execPath, cli, ...args, '--repos-dir', join(home, 'workspace'))
   const branches = () => git('branch', '--format=%(refname:short)').split('\n')
 
   run(home, 'git', 'init', '-b', 'trunk', repo)
@@ -513,80 +365,5 @@ function fixture(t) {
   git('remote', 'add', 'origin', origin)
   git('fetch', 'origin')
   git('remote', 'set-head', 'origin', '-a')
-  return { home, repo, tree, git, clean, branches, run }
+  return { home, repo, tree, git, ago, clean, branches, run }
 }
-
-test('open file descriptors protect linked and primary checkouts even in hard', (t) => {
-  const { home, repo, tree, git, clean, branches } = fixture(t)
-  git('worktree', 'add', '-b', 'linked', tree)
-  const files = [tree, repo].map((dir) => join(dir, 'file'))
-  const handles = files.map((path) => {
-    writeFileSync(path, 'unsaved')
-    return openSync(path, 'r')
-  })
-  try {
-    assert.match(clean(home, '--hard'), /0 planned/)
-    assert.match(clean(home, '--hard', '--apply'), /0 completed/)
-    assert.ok(files.every(existsSync))
-    assert.deepEqual(branches(), ['linked', 'trunk'])
-    assert.match(git('status', '--porcelain'), /M file/)
-  } finally {
-    for (const fd of handles) closeSync(fd)
-  }
-  assert.match(clean(home, '--hard'), /3 planned/)
-})
-
-test('--apply runs hard without a preview and uses the current scan', (t) => {
-  const { home, git, clean, branches } = fixture(t)
-  git('branch', 'first')
-  assert.match(clean(home, '--hard', '--apply'), /1 completed/)
-  assert.match(clean(home, '--hard'), /0 planned/)
-  git('branch', 'second')
-  assert.match(clean(home, '--hard', '--apply'), /1 completed/)
-  assert.deepEqual(branches(), ['trunk'])
-})
-
-test('apply requires a matching single-use preview before any branch deletion', (t) => {
-  const { home, git, clean, branches } = fixture(t)
-  git('branch', 'a')
-  assert.throws(() => clean(home, 'apply', '--soft'), /Missing preview/)
-  clean(home, '--soft')
-  git('branch', 'b')
-  assert.throws(() => clean(home, 'apply', '--soft'), /Plan changed/)
-  assert.deepEqual(branches(), ['a', 'b', 'trunk'])
-  clean(home, '--soft')
-  assert.throws(() => clean(home, 'apply', '--hard'), /Plan changed/)
-  clean(home, '--soft')
-  clean(home, 'apply', '--soft')
-  assert.throws(() => clean(home, 'apply', '--soft'), /Missing preview/)
-})
-
-test('same-status edits invalidate the whole preview including earlier worktrees', (t) => {
-  const { home, repo, tree, git, clean } = fixture(t)
-  git('worktree', 'add', '-b', 'linked', tree)
-  for (const dir of [repo, tree]) {
-    const file = join(dir, 'file')
-    writeFileSync(file, 'before')
-    clean(home, '--hard')
-    writeFileSync(file, 'after!')
-    assert.throws(() => clean(home, 'apply', '--hard'), /Plan changed/)
-    assert.ok(existsSync(tree))
-    assert.match(git('status', '--porcelain'), /M file/)
-  }
-})
-
-test('opening a worktree file after preview stops cleanup before deleting other trees', (t) => {
-  const { home, tree, git, clean, branches } = fixture(t)
-  const other = join(home, 'other')
-  git('worktree', 'add', '-b', 'linked', tree)
-  git('worktree', 'add', '-b', 'other', other)
-  assert.match(clean(home, '--soft'), /4 planned/)
-  const fd = openSync(join(other, 'file'), 'r')
-  try {
-    assert.throws(() => clean(home, 'apply', '--soft'), /Plan changed/)
-    assert.ok(existsSync(tree) && existsSync(other))
-    assert.deepEqual(branches(), ['linked', 'other', 'trunk'])
-  } finally {
-    closeSync(fd)
-  }
-})
