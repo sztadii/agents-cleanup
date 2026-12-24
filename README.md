@@ -15,7 +15,7 @@ By default, the command counts matches. `apply` or `--apply` scans again and del
 
 ```sh
 agents-cleanup --repos-dir ~/projects --days 2
-agents-cleanup apply --repos-dir ~/projects --days 2
+agents-cleanup --repos-dir ~/projects --days 2 --apply
 ```
 
 - `--repos-dir PATH` scans non-hidden repositories directly under PATH. Defaults to the current directory. Repeat for multiple folders. Sessions are always global.
